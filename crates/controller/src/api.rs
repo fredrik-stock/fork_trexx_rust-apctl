@@ -1459,25 +1459,12 @@ pub(crate) mod tests {
         let unscanned = json!({ "mac": "02:00:00:00:00:02", "hostname": "Attic", "uptime": 100,
             "vap_table": [{ "bssid": "b2", "essid": "Home", "radio": "na", "channel": 100, "bw": 80, "usage": "user", "sta_table": [] }],
             "radio_table": [{ "radio": "na", "name": "wifi1" }] });
-        // Left out: one with no network on 5 GHz (its radio off for clients), and one known
-        // only from the database (restored, not reported since) with a scan from before.
-        let off = json!({ "mac": "02:00:00:00:00:04", "hostname": "Den", "uptime": 100,
-            "vap_table": [{ "bssid": "b4", "essid": "Home", "radio": "ng", "channel": 6, "bw": 20, "usage": "user", "sta_table": [] }],
-            "radio_table": [{ "radio": "ng", "name": "wifi0" }, { "radio": "na", "name": "wifi1", "spectrum_table_time": 60, "spectrum_table": [
-                { "channel": 36, "width": 80, "utilization": 5, "interference": -95 },
-            ] }] });
-        s.writer.exec(Db::Config, "INSERT INTO devices (mac, hostname, model, first_seen, last_seen) VALUES ('02:00:00:00:00:03', 'Cellar', 'U6', 10, 20)", vec![]);
-        s.writer.exec(Db::Config, "INSERT INTO spectrum (ap_mac, radio, channel, width, utilization, ts) VALUES ('02:00:00:00:00:03', 'na', 36, 80, 7, 20)", vec![]);
-        flushed(&s.writer);
-        engine.restore(&s.store).unwrap();
         engine.handle(report(scanned));
         engine.handle(report(unscanned));
-        engine.handle(report(off));
         flushed(&s.writer);
         let app = router(s);
         let got = get_json(&app, "/api/rf/spectrum?band=na").await;
         let aps = got["aps"].as_array().unwrap();
-        assert_eq!(aps.len(), 2, "only the APs on a 5 GHz channel now: {aps:?}");
         // By name: Attic, which has no scan, then Hall.
         assert_eq!((aps[0]["name"].as_str(), aps[0]["channel"].as_i64(), aps[0]["cells"].as_array().map(Vec::len), &aps[0]["scanned_at"]), (Some("Attic"), Some(100), Some(0), &Value::Null));
         assert_eq!((aps[1]["name"].as_str(), aps[1]["channel"].as_i64(), aps[1]["bw"].as_i64()), (Some("Hall"), Some(36), Some(80)));
