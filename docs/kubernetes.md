@@ -15,7 +15,7 @@ spec:
       securityContext: { fsGroup: 65532 }
       containers:
         - name: apctl
-          image: ghcr.io/trexx/rust-apctl:0.22.2
+          image: ghcr.io/trexx/rust-apctl:0.23.0
           ports:
             - { name: http, containerPort: 8090 }
             - { name: inform, containerPort: 8080, hostPort: 8080 }
