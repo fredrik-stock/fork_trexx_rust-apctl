@@ -1481,8 +1481,10 @@ struct ScanCell {
 /// (utilisation and interference per channel, at the width it scanned), when it
 /// ran and the channel the AP is on, beside the band's 20 MHz channels: which the
 /// site's country allows (indoor, or outdoor by the site's default) and which
-/// need radar detection (DFS). APs that report the band but have not scanned it
-/// are listed without cells.
+/// need radar detection (DFS). Only APs on a channel of the band now are listed:
+/// one with no network on it (its radio off for clients), or not reported since
+/// apctl started, is left out, whatever it scanned. One that has not scanned the
+/// band is listed without cells.
 pub async fn spectrum(State(s): State<AppState>, Query(q): Query<SpectrumQuery>) -> Result<Json<Value>, ApiError> {
     let band = q.band;
     if !matches!(band.as_str(), "ng" | "na") {
@@ -1499,13 +1501,13 @@ pub async fn spectrum(State(s): State<AppState>, Query(q): Query<SpectrumQuery>)
     let mut aps: BTreeMap<String, ScanRow> = BTreeMap::new();
     let row = |mac: &str| ScanRow { mac: mac.to_string(), name: None, channel: None, bw: None, scanned_at: None, cells: Vec::new(), scanning: false };
     for (mac, d) in &live.devices {
-        if let Some(r) = d.snapshot.radios.iter().find(|r| r.radio == band) {
+        if let Some(r) = d.snapshot.radios.iter().find(|r| r.radio == band && r.channel.is_some()) {
             let a = aps.entry(mac.to_string()).or_insert_with(|| row(&mac.to_string()));
             (a.channel, a.bw) = (r.channel, r.bw);
         }
     }
     for (mac, channel, width, utilization, interference, ts) in rows {
-        let a = aps.entry(mac.clone()).or_insert_with(|| row(&mac));
+        let Some(a) = aps.get_mut(&mac) else { continue };
         a.scanned_at = a.scanned_at.max(Some(ts));
         a.cells.push(ScanCell { channel, width, utilization, interference });
     }

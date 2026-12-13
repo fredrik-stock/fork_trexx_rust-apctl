@@ -207,7 +207,7 @@ export function ChannelScan({ band, neighbors }: { band: string; neighbors: Neig
                     {view.aps.length === 0 ? (
                       <tr>
                         <td colSpan={columns.length + 2} className="muted small">
-                          No AP reports {bandName(band)}.
+                          No AP is on a {bandName(band)} channel.
                         </td>
                       </tr>
                     ) : (
