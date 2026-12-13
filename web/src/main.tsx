@@ -277,7 +277,12 @@ function Shell({ user, readOnly }: { user: string | null; readOnly: boolean }) {
   return (
     <div>
       <header className="top" ref={header}>
-        <span className="brand">apctl</span>
+        <span className="brand">
+          apctl
+          {status.data && (
+            <span className="version">{status.data.version}</span>
+          )}
+        </span>
         <nav>
           <NavLink to="/" end>
             Overview

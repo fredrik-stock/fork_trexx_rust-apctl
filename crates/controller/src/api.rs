@@ -442,6 +442,7 @@ async fn status(State(s): State<AppState>) -> ApiResult {
         "clients_weak": weak,
         "weak_signal_dbm": WEAK_SIGNAL,
         "settings_unreadable": settings_unreadable,
+        "version": crate::backup::VERSION,
     })))
 }
 
@@ -1502,8 +1503,9 @@ pub(crate) mod tests {
         let status = get_json(&app, "/api/status").await;
         assert_eq!((&status["clients_connected"], &status["clients_by_band"], &status["clients_weak"]), (&json!(1), &json!({ "na": 1 }), &json!(0)));
         assert_eq!(status["weak_signal_dbm"], -75, "the threshold the count uses, for its label");
-        assert_eq!(keys(&status), "clients_by_band,clients_connected,clients_weak,counters,mode,settings_unreadable,source,started,weak_signal_dbm", "what the pages read");
+        assert_eq!(keys(&status), "clients_by_band,clients_connected,clients_weak,counters,mode,settings_unreadable,source,started,version,weak_signal_dbm", "what the pages read");
         assert_eq!(status["settings_unreadable"], false);
+        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"), "the header shows it");
     }
 
     #[tokio::test]

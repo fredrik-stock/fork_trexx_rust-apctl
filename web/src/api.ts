@@ -388,6 +388,8 @@ export interface Status {
   weak_signal_dbm: number;
   /** The stored settings did not parse at start, and apctl runs (in shadow mode) without them until a backup is restored or they are imported. */
   settings_unreadable: boolean;
+  /** apctl's own version, shown beside its name in the header. */
+  version: string;
   /** Since apctl started. */
   counters: Record<"informs" | "notifications" | "log_errors" | "replies" | "config_pushes" | "decode_errors" | "logs" | "events" | "syslog_dropped", number>;
 }
