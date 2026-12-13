@@ -92,6 +92,12 @@ function ScanRows({ ap, view, now }: { ap: ApScan; view: SpectrumView; now: numb
             ? "not scanned yet"
             : `scanned ${ago(ap.scanned_at, now)}`}
       </div>
+      {ap.channel === null && (
+        // No network on the band (as the Radios table tells it): it still scans it.
+        <div className="small scan-off" title="No SSIDs on this band, so the AP does not broadcast on it; it still scans it">
+          {bandName(view.band)} Radio Off
+        </div>
+      )}
     </th>
   );
   if (widths.length === 0)
