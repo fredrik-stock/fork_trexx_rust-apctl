@@ -974,10 +974,6 @@ input.search {
   text-decoration: underline dotted;
   text-underline-offset: 3px;
 }
-.scan-off {
-  color: var(--warn);
-  white-space: nowrap;
-}
 .scan-cell {
   border: 1px solid var(--border);
   font-variant-numeric: tabular-nums;
