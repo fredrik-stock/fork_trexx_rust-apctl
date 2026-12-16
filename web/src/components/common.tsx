@@ -548,6 +548,15 @@ const EVENTS: { [K in EventKind]: EventSpec<K> } = {
     describe: (d) =>
       `${d.from ?? "?"} → ${d.to ?? "?"}${d.custom ? " (custom firmware)" : ""}`,
   },
+  ap_inform_failed: {
+    label: "Couldn't reach controller",
+    tone: "warn",
+    describe: (d) =>
+      parts(
+        d.detail ?? d.reason,
+        d.clock_unset && "before its clock was set (shown at its start)",
+      ),
+  },
   client_wrong_password: {
     label: "Wrong password?",
     tone: "warn",

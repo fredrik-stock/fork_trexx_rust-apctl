@@ -12,7 +12,7 @@ import {
   useSeries,
   useSiteTop,
 } from "../api";
-import type { InformError, LldpNeighbor, TimeSpan } from "../api";
+import type { LldpNeighbor, TimeSpan } from "../api";
 import { COLORS, Chart, SpanPage, useTimeSpan } from "../components/Chart";
 import {
   Dot,
@@ -30,7 +30,6 @@ import {
   bandChannel,
   bytes,
   canonicalMac,
-  clock,
   compact,
   duration,
   moved,
@@ -199,9 +198,6 @@ function DevicePage({ mac }: { mac: string }) {
           />
         )}
       </div>
-      {ap.inform_errors.length > 0 && (
-        <InformErrors errors={ap.inform_errors} />
-      )}
 
       <div className="grid2">
         <ApCharts mac={mac} range={range} />
@@ -364,42 +360,6 @@ function neighborText(n: LldpNeighbor, named: boolean) {
 function wearText(level: number) {
   if (level >= 11) return "past its life";
   return `${(level - 1) * 10}–${level * 10}%`;
-}
-
-/** The AP's own record of failing to reach its controller. */
-function InformErrors({ errors }: { errors: InformError[] }) {
-  const now = useNow();
-  return (
-    <div className="panel">
-      <div className="panel-head">
-        <b>Failures to reach the controller</b>
-        <span className="muted small">
-          as the AP recorded them (its last few)
-        </span>
-      </div>
-      <table className="table">
-        <THead columns={["When", "Reason", "Detail"]} />
-        <tbody>
-          {errors.map((e, i) => (
-            <tr key={i}>
-              <td>
-                {e.at == null ? (
-                  <span className="muted">clock not set</span>
-                ) : (
-                  <>
-                    {clock(e.at, now)}{" "}
-                    <span className="muted">({ago(e.at, now)})</span>
-                  </>
-                )}
-              </td>
-              <td>{e.reason ?? "—"}</td>
-              <td className="muted small">{e.detail ?? ""}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
 }
 
 function ApCharts({ mac, range }: { mac: string; range: TimeSpan }) {

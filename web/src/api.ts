@@ -323,6 +323,11 @@ export interface EventPayloads {
   ap_upgrade_progress: { step?: "preparing" | "downloading" | "writing" | null };
   ap_upgrade_failed: { detail?: string | null; reason?: string | null };
   ap_upgraded: { from?: string | null; to?: string | null; custom?: boolean };
+  /**
+   * One of the AP's own records of failing to reach its controller, at the time it recorded it. `detail`: its own words, with the address it tried.
+   * `clock_unset`: recorded before its clock was set, so placed at its start.
+   */
+  ap_inform_failed: { reason?: string | null; detail?: string | null; clock_unset?: boolean };
   client_wrong_password: { vap?: string | null };
   client_steered: { signal?: number | null; result?: string | null; candidates?: { bssid: string; channel: number | null }[] };
   client_experience: { anomalies?: string[]; satisfaction?: number | null; signal?: number | null };

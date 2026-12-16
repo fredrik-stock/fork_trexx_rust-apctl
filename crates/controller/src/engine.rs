@@ -133,7 +133,7 @@ crate::model::named_enum! {
         DfsRadar = "dfs_radar", RogueAp = "rogue_ap", NetworkThreat = "network_threat", RadioChanged = "radio_changed",
         ConfigPushed = "config_pushed", ConfigApplied = "config_applied", DryrunCompared = "dryrun_compared",
         ApUpgradeSent = "ap_upgrade_sent", ApUpgradeStarted = "ap_upgrade_started", ApUpgradeProgress = "ap_upgrade_progress", ApUpgradeFailed = "ap_upgrade_failed",
-        ApUpgraded = "ap_upgraded",
+        ApUpgraded = "ap_upgraded", ApInformFailed = "ap_inform_failed",
         ApPending = "ap_pending", ApAdopting = "ap_adopting", ApAdopted = "ap_adopted", ApForgotten = "ap_forgotten", ApHostKeyMismatch = "ap_host_key_mismatch",
         ApRestartRequested = "ap_restart_requested", ApProvisionRequested = "ap_provision_requested", ApTerminalOpened = "ap_terminal_opened",
         ClientConnected = "client_connected", ClientDisconnected = "client_disconnected", ClientConnectFailed = "client_connect_failed", ClientRoamed = "client_roamed",
@@ -621,6 +621,10 @@ pub struct Engine {
     /// (`Jump::step`), so it counts the time the host was suspended (the AP ran on) and not a
     /// step of the clock either way. From the database at start (`restore`), as last stored.
     uptimes: HashMap<Mac, (i64, Ts)>,
+    /// The time of the newest of each AP's failures to reach its controller already made an
+    /// event (see `inform_failures`), on the AP's own clock. From the database at start
+    /// (`restore`); kept when an AP is forgotten, as its events are.
+    inform_failures: HashMap<Mac, Ts>,
     /// How the clocks are read (see `read_clock`), their last reading, and the readings a
     /// jump is told by.
     clock: ReadClock,
@@ -658,7 +662,7 @@ impl Engine {
             writer, keys, renderer: None, live, counters, tx, radios: HashMap::new(), mcast_prev: HashMap::new(), bss_prev: HashMap::new(),
             logevents: Default::default(), isolated: HashMap::new(), last_prune: 0, written: Default::default(), syslog_unknown: HashMap::new(),
             syslog_ciphers: Default::default(), logs_announced: HashMap::new(), lines_dropped: (0, None), alerts: None, first_tick: None,
-            resumed: Ts::MIN, uptimes: HashMap::new(), clock: Box::new(|| {
+            resumed: Ts::MIN, uptimes: HashMap::new(), inform_failures: HashMap::new(), clock: Box::new(|| {
                 let read = crate::clock::Reading::now();
                 (read, Some(read.wall))
             }),
@@ -689,7 +693,7 @@ impl Engine {
     /// returned as the error they are, for the caller to decide on; a failed read
     /// of the database is an error.
     pub fn restore(&mut self, store: &store::Store) -> anyhow::Result<Option<anyhow::Error>> {
-        let (devices, clients, aliases, state, pushes) = store.read(Db::Config, |c| {
+        let (devices, clients, aliases, state, pushes, failures) = store.read(Db::Config, |c| {
             // Oldest first: of two stored with one IP (one gone, its address given to the other), the AP seen there last keeps it.
             let mut stmt = c.prepare("SELECT mac, last_seen, uptime, version, hash_id, ip, hostname, model, model_display, offline FROM devices ORDER BY last_seen")?;
             let devices = stmt
@@ -724,7 +728,11 @@ impl Engine {
             let aliases = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, Alias { alias: r.get(1)?, note: r.get(2)? })))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((devices, clients, aliases, state, store::stored_pushes(c, None)?))
+            let mut stmt = c.prepare("SELECT device_mac, MAX(COALESCE(json_extract(data, '$.ap_time'), ts)) FROM events WHERE kind = ?1 AND device_mac IS NOT NULL GROUP BY device_mac")?;
+            let failures = stmt
+                .query_map([EventKind::ApInformFailed.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Ts>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((devices, clients, aliases, state, store::stored_pushes(c, None)?, failures))
         })?;
         // Parsed before the live view is locked.
         let (state, unreadable) = match state.map(|(json, at)| serde_json::from_str::<Value>(&json).map(|s| (s, at))) {
@@ -733,6 +741,7 @@ impl Engine {
             None => (None, None),
         };
         self.stored_config = pushes;
+        self.inform_failures = failures.into_iter().filter_map(|(mac, ts)| Some((mac.parse::<Mac>().ok()?, ts))).collect();
         let mut live = self.live.write().unwrap();
         for (mac, known, hash_id) in devices {
             let Ok(mac) = mac.parse::<Mac>() else { continue };
@@ -890,9 +899,12 @@ impl Engine {
             self.write_device_if_due(ts, &snap.ap, prev);
             // On the clock of `uptimes`: a suspend the inform waited across in the queue passed after it was read.
             let at = ts - Ts::try_from(self.slept.as_secs()).unwrap_or(0);
-            let events = lifecycle_events(ts, at, &snap.ap, prev, known, self.uptimes.get(&mac).copied());
+            let mut events = lifecycle_events(ts, at, &snap.ap, prev, known, self.uptimes.get(&mac).copied());
             if let Some(up) = snap.ap.uptime {
                 self.uptimes.insert(mac, (up, at));
+            }
+            if let Some(newest) = inform_failures(ts, &snap.ap, self.inform_failures.get(&mac).copied(), &mut events) {
+                self.inform_failures.insert(mac, newest);
             }
             (events, prev.is_none_or(|p| !p.online))
         };
@@ -2398,6 +2410,47 @@ fn lifecycle_events(ts: Ts, at: Ts, a: &crate::model::ApSample, prev: Option<&De
     events
 }
 
+/// How long after the newest failure already reported an AP must have started for a failure
+/// it recorded before its clock was set to be another: such a failure is placed at its start,
+/// worked out from each inform (its time less the AP's uptime), which moves by a second or two
+/// from one inform to the next.
+const BOOT_SLACK: Ts = 60;
+
+/// The failures to reach its controller the AP lists in its inform at `ts` (`last_error_conns`,
+/// its last few) that are newer than `seen`, the newest already made an event, as
+/// `ap_inform_failed` events (pushed onto `events`); and the newest of them, if any.
+///
+/// Each is placed at the time the AP recorded it, though no later than the inform that
+/// reports it (an AP's clock may run a little ahead: its own time is kept as `ap_time`). One recorded before the AP's clock was
+/// set has no time: it is taken to be from the AP's present start, is placed there, and is new
+/// only if the AP started after `seen`.
+fn inform_failures(ts: Ts, a: &crate::model::ApSample, seen: Option<Ts>, events: &mut Vec<Event>) -> Option<Ts> {
+    let start = a.uptime.map(|up| ts - up);
+    let mut newest = None;
+    // Oldest first, as they happened.
+    for e in a.inform_errors.iter().rev() {
+        let (at, new) = match (e.at, start) {
+            (Some(at), _) => (at, seen.is_none_or(|s| at > s)),
+            (None, Some(start)) => (start, seen.is_none_or(|s| start > s + BOOT_SLACK)),
+            (None, None) => continue,
+        };
+        if !new {
+            continue;
+        }
+        let mut data = json!({ "reason": e.reason, "detail": e.detail });
+        if e.at.is_none() {
+            data["clock_unset"] = json!(true);
+        }
+        // Kept for `restore`, which takes the newest from the stored events.
+        if at > ts {
+            data["ap_time"] = json!(at);
+        }
+        events.push(Event::device(at.min(ts), EventKind::ApInformFailed, a.mac, data));
+        newest = newest.max(Some(at));
+    }
+    newest
+}
+
 /// The AP's live view after an inform at `ts`, and the snapshot it replaces
 /// (if whole), for the caller to drop once the lock is released.
 fn device_view(ts: Ts, snap: Snapshot, prev: Option<DeviceView>) -> (DeviceView, Option<Snapshot>) {
@@ -2639,7 +2692,7 @@ mod tests {
         let names: Vec<&str> = EventKind::ALL.iter().map(|k| k.as_str()).collect();
         let known = "ap_seen ap_online ap_offline ap_restarted ap_firmware_changed ap_isolated ap_crash ap_process_restarted ap_scan_done ap_event \
                      dfs_radar rogue_ap network_threat radio_changed config_pushed config_applied dryrun_compared ap_upgrade_sent ap_upgrade_started \
-                     ap_upgrade_progress ap_upgrade_failed ap_upgraded ap_pending ap_adopting ap_adopted ap_forgotten ap_host_key_mismatch \
+                     ap_upgrade_progress ap_upgrade_failed ap_upgraded ap_inform_failed ap_pending ap_adopting ap_adopted ap_forgotten ap_host_key_mismatch \
                      ap_restart_requested ap_provision_requested ap_terminal_opened client_connected client_disconnected client_connect_failed client_roamed \
                      client_renamed client_kicked client_steered client_wrong_password client_experience client_reconnect_requested client_blocked \
                      client_unblocked settings_imported settings_changed channel_plan";
@@ -3540,6 +3593,64 @@ mod tests {
         let d = &live.devices[&AP1.parse().unwrap()];
         assert!(d.snapshot.vaps.is_empty() && d.snapshot.clients.is_empty());
         assert_eq!(d.last_full_inform, ts);
+    }
+
+    #[test]
+    fn the_ap_s_failures_to_reach_its_controller_are_events_once() {
+        // The AP keeps UTC: 2026-10-12T18:44:26 is 1_791_830_666.
+        const NOW: Ts = 1_791_830_666;
+        let failure = |code: i64, at: &str| json!({ "error_reason": code, "last_error_str": format!("Timeout ({at})"), "timestamp": at });
+        let feed = |h: &mut Harness, ts: Ts, uptime: i64, failures: &[Value]| {
+            let mut p = inform(AP1, uptime, &[]);
+            let local = format!("2026-10-12T{:02}:{:02}:{:02}", (ts - NOW + 18 * 3600 + 44 * 60 + 26) / 3600, (ts - NOW + 44 * 60 + 26) / 60 % 60, (ts - NOW + 26) % 60);
+            p["time"] = json!(ts);
+            p["timestamp"] = json!(local);
+            p["last_error_conns"] = json!(failures);
+            h.engine.handle(Input::Inform { ts, payload: p });
+        };
+        let failed = |h: &mut Harness| -> Vec<(Ts, Value)> {
+            let new = events(h).iter().filter(|(k, _)| *k == "ap_inform_failed").count();
+            flushed(&h.writer);
+            let all: Vec<(Ts, Value)> = h
+                .store
+                .read(Db::Config, |c| {
+                    let mut stmt = c.prepare("SELECT ts, data FROM events WHERE kind = 'ap_inform_failed' ORDER BY id")?;
+                    let rows = stmt.query_map([], |r| Ok((r.get::<_, Ts>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(rows.into_iter().map(|(ts, d)| (ts, serde_json::from_str(&d).unwrap())).collect())
+                })
+                .unwrap();
+            all[all.len() - new..].to_vec()
+        };
+        // One before its clock was set (at its start, 3000 s ago), two since, and one newer
+        // than the inform that reports it (the AP's clock a little ahead).
+        let before = vec![failure(4, "1970-01-01T00:00:12"), failure(4, "2026-10-12T18:00:00"), failure(3, "2026-10-12T18:10:00")];
+        let mut h = harness();
+        feed(&mut h, NOW, 3000, &before);
+        let got = failed(&mut h);
+        let at: Vec<Ts> = got.iter().map(|(ts, _)| *ts).collect();
+        assert_eq!(at, [NOW - 3000, NOW - 2666, NOW - 2066]);
+        assert_eq!(got[0].1, json!({ "reason": "timeout", "detail": "Timeout (1970-01-01T00:00:12)", "clock_unset": true }));
+        assert_eq!(got[2].1, json!({ "reason": "unreachable", "detail": "Timeout (2026-10-12T18:10:00)" }));
+        // Listed again (its start a second off): none new.
+        feed(&mut h, NOW + 11, 3010, &before);
+        assert_eq!(failed(&mut h), []);
+        // A new one, a few seconds ahead of the inform: at the inform.
+        let mut more = before.clone();
+        more.push(failure(4, "2026-10-12T18:45:00"));
+        feed(&mut h, NOW + 30, 3030, &more);
+        let got = failed(&mut h);
+        assert_eq!((got.len(), got[0].0, &got[0].1["ap_time"]), (1, NOW + 30, &json!(NOW + 34)));
+        feed(&mut h, NOW + 40, 3040, &more);
+        assert_eq!(failed(&mut h), []);
+        // Nor after apctl restarts (which takes the AP's time for the last).
+        let mut h = h.restarted();
+        feed(&mut h, NOW + 60, 3060, &more);
+        assert_eq!(failed(&mut h), []);
+        // The AP restarts and fails before its clock is set: a new one, at its new start.
+        feed(&mut h, NOW + 3600, 100, &[failure(1, "1970-01-01T00:00:05")]);
+        assert_eq!(failed(&mut h).iter().map(|(ts, _)| *ts).collect::<Vec<_>>(), [NOW + 3500]);
+        feed(&mut h, NOW + 3611, 110, &[failure(1, "1970-01-01T00:00:05")]);
+        assert_eq!(failed(&mut h), []);
     }
 
     #[test]
