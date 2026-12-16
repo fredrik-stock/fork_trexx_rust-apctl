@@ -19,6 +19,8 @@ type RadioForm = {
   loadbalance_enabled: boolean;
   /** Null while unset (the AP then keeps its own limit). */
   maxsta: number | null;
+  /** Channel AI may change the width. */
+  apctl_width_auto: boolean;
 };
 
 /** The sensitivity level shown while unset: the weakest the settings accept. */
@@ -47,6 +49,7 @@ export function radioForm(r: RadioSettings): RadioForm {
     sens_level: r.sens_level,
     loadbalance_enabled: r.loadbalance_enabled ?? false,
     maxsta: r.maxsta,
+    apctl_width_auto: r.apctl_width_auto ?? false,
   };
 }
 
@@ -54,13 +57,21 @@ export function radioForm(r: RadioSettings): RadioForm {
 const allowed = (r: RadioSettings, outdoor: boolean, ht: number) =>
   (outdoor ? r.channels_outdoor : r.channels)[String(ht)] ?? [];
 
-/** A fixed channel that isn't allowed (at this width, indoors or out) falls back to auto. */
+/**
+ * The width the radio runs at once saved: while Channel AI may change it, the
+ * narrower of the one a plan set (`ht_now`) and the one shown (the most it may
+ * set), as the server keeps it; else the one shown.
+ */
+const runsAt = (r: RadioSettings, f: RadioForm) =>
+  f.apctl_width_auto && r.ht_now != null ? Math.min(r.ht_now, f.ht) : f.ht;
+
+/** A fixed channel that isn't allowed (at the width it runs at, indoors or out) falls back to auto. */
 export const keepAllowed = (
   r: RadioSettings,
   f: RadioForm,
   outdoor: boolean,
 ): RadioForm =>
-  f.channel !== "auto" && !allowed(r, outdoor, f.ht).includes(f.channel)
+  f.channel !== "auto" && !allowed(r, outdoor, runsAt(r, f)).includes(f.channel)
     ? { ...f, channel: "auto" }
     : f;
 
@@ -70,8 +81,13 @@ const POWER: Option<string>[] = [
   ["medium", "Medium"],
   ["low", "Low"],
   ["custom", "Custom"],
+  ["channel_ai", "Channel AI"],
   ["disabled", "Off (radio disabled)"],
 ];
+
+/** A mode with a power of its own: custom, and Channel AI's (the power it starts from). */
+export const hasPower = (mode: string | undefined) =>
+  mode === "custom" || mode === "channel_ai";
 
 export function RadioFields({
   r,
@@ -94,16 +110,17 @@ export function RadioFields({
   const widths = Object.keys(r.channels)
     .map(Number)
     .filter((w) => w <= r.caps.max_width);
-  const legal = allowed(r, outdoor, form.ht);
+  const legal = allowed(r, outdoor, runsAt(r, form));
   const lo = r.caps.min_txpower;
   const hi = r.caps.max_txpower;
-  // Custom power starts at the most the radio can do (what High gives), so
-  // the power shown is the one sent; with none, the AP would stay on auto.
+  // Custom power, and the most Channel AI may set, start at the power set, else
+  // the most the radio can do (what High gives), so the power shown is the one
+  // sent; with none, the AP would stay on auto.
   const setPowerMode = (m: string) =>
     onChange({
       ...form,
       tx_power_mode: m,
-      tx_power: m === "custom" ? (form.tx_power ?? hi) : form.tx_power,
+      tx_power: hasPower(m) ? (form.tx_power ?? hi) : form.tx_power,
     });
   // Likewise a fixed level or a client limit, turned on while unset, starts at
   // the value shown, so that one is sent rather than the render's default.
@@ -139,6 +156,16 @@ export function RadioFields({
             }),
           ]}
         />
+        {r.radio === "na" && (
+          <Toggle
+            {...bind("apctl_width_auto")}
+            label={`Channel AI may change the width, up to the one set${
+              form.apctl_width_auto && r.ht_now != null && r.ht_now !== r.ht
+                ? ` (now ${r.ht_now} MHz)`
+                : ""
+            }`}
+          />
+        )}
       </Row>
       <Row label="Transmit power">
         <Select
@@ -146,16 +173,26 @@ export function RadioFields({
           onChange={setPowerMode}
           options={POWER}
         />
-        {form.tx_power_mode === "custom" && (
+        {hasPower(form.tx_power_mode) && (
           <label className="small">
             <NumberInput
               {...bind("tx_power")}
-              aria-label="Custom transmit power"
+              aria-label={
+                form.tx_power_mode === "custom"
+                  ? "Custom transmit power"
+                  : "Most transmit power"
+              }
               fallback={hi}
               min={lo}
               max={hi}
             />{" "}
             dBm ({lo}–{hi})
+            {form.tx_power_mode === "channel_ai" &&
+              `, the most: Channel AI turns it down from there where your APs contend, and back up${
+                r.tx_power_now != null && r.tx_power_mode === "channel_ai"
+                  ? ` (now ${r.tx_power_now} dBm)`
+                  : ""
+              }`}
           </label>
         )}
       </Row>

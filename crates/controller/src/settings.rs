@@ -493,14 +493,18 @@ pub async fn passphrase(State(s): State<AppState>, Path(id): Path<String>) -> Re
 /// Fields of an AP radio an edit may change, which its description names.
 const RADIO_FIELDS: &[&str] = &[
     "radio", "name", "channel", "ht", "tx_power_mode", "tx_power", "min_rssi_enabled", "min_rssi", "hard_noise_floor_enabled", "sens_level_enabled", "sens_level",
-    "antenna_gain", "antenna_id", "vwire_enabled", "loadbalance_enabled", "maxsta",
+    "antenna_gain", "antenna_id", "vwire_enabled", "loadbalance_enabled", "maxsta", "apctl_width_auto", "apctl_power_auto",
+    "apctl_power_max", "apctl_width_max",
 ];
 
 /// The [`RADIO_FIELDS`] the editor shows.
 const RADIO_VIEW_FIELDS: &[&str] = &[
     "radio", "channel", "ht", "tx_power_mode", "tx_power", "min_rssi_enabled", "min_rssi", "hard_noise_floor_enabled", "sens_level_enabled", "sens_level",
-    "antenna_gain", "antenna_id", "loadbalance_enabled", "maxsta",
+    "antenna_gain", "antenna_id", "loadbalance_enabled", "maxsta", "apctl_width_auto",
 ];
+
+/// The power mode the editor shows for, and sends to give, a radio whose power Channel AI sets.
+pub(crate) const CHANNEL_AI_POWER: &str = "channel_ai";
 
 /// Fields of an AP the editor shows and edits, besides its radios.
 const DEVICE_FIELDS: &[&str] = &[
@@ -572,7 +576,23 @@ fn radio_view(state: &Value, r: &Value, reported: &Value) -> Value {
     // The width set (`ht`, else Channel AI's or the band's default), and the one the radio runs at.
     v["ht"] = json!(apcfg::configured_width(state, site_id(state).unwrap_or_default(), r));
     v["width"] = json!(radio_width(state, r));
+    // A width Channel AI may change shows the width chosen, with the one set now apart.
+    if r["apctl_width_auto"].as_bool() == Some(true)
+        && let Some(most) = num(&r["apctl_width_max"])
+    {
+        v["ht_now"] = v["ht"].clone();
+        v["ht"] = json!(most);
+    }
     v["caps"] = json!(RadioCaps::of(r, reported));
+    // A power Channel AI sets shows as its own mode (stored as a custom power, see
+    // `radio_edit`), with the most it may have as its power and the one it has now apart.
+    if r["apctl_power_auto"].as_bool() == Some(true) {
+        v["tx_power_mode"] = json!(CHANNEL_AI_POWER);
+        v["tx_power_now"] = r["tx_power"].clone();
+        if let Some(most) = num(&r["apctl_power_max"]) {
+            v["tx_power"] = json!(most);
+        }
+    }
     v["channels"] = channels(state, band, false);
     v["channels_outdoor"] = channels(state, band, true);
     // The "interference blocker" exists only on radios reporting this capability.
@@ -709,7 +729,7 @@ pub(crate) fn outdoor(state: &Value, d: &Value) -> bool {
 
 /// The channel widths (MHz) of a band, narrowest first; a radio has those up
 /// to its [`RadioCaps::max_width`].
-fn band_widths(band: &str) -> &'static [i64] {
+pub(crate) fn band_widths(band: &str) -> &'static [i64] {
     match band {
         "ng" => &[20, 40],
         "na" => &[20, 40, 80, 160],
@@ -1773,10 +1793,27 @@ pub fn apply_device(state: &mut Value, e: &DeviceEdit) -> Result<String, String>
         radio_edit(e, rp, &before, &mut d, iot_lock)?;
     }
 
+    let c = country(state);
+    // Channel AI's width turned off puts the width chosen back (`radio_edit`), on which the
+    // fixed channel a plan set at a narrower width may not be legal (its block at that width
+    // not, so none of it): auto, as the next plan places it. A channel given anew in the
+    // same edit is checked as any.
+    for rp in radio_edits {
+        let band = rp["radio"].as_str().unwrap_or("");
+        let was = inform_radio(&before, band);
+        if rp["apctl_width_auto"].as_bool() != Some(false) || was.is_none_or(|r| r["apctl_width_auto"].as_bool() != Some(true)) || !(rp["channel"].is_null() || num(&rp["channel"]) == was.and_then(|r| num(&r["channel"]))) {
+            continue;
+        }
+        let Some(r) = inform_radio(&d, band) else { continue };
+        let width = radio_width(state, r);
+        if illegal_fixed_channel(c, r, width, o).is_some() {
+            inform_radio_mut(&mut d, band).expect("found above")["channel"] = json!("auto");
+        }
+    }
+
     // A fixed channel must be legal for its (possibly new) width, on the radios
     // edited, or on all of them when outdoor mode changed.
     let outdoor_changed = o != outdoor(state, &before);
-    let c = country(state);
     for r in d["radio_table"].as_array().into_iter().flatten() {
         let band = r["radio"].as_str().unwrap_or("");
         let edited = radio_edits.iter().any(|rp| rp["radio"].as_str() == Some(band));
@@ -1871,11 +1908,38 @@ fn radio_edit(e: &DeviceEdit, rp: &Value, before: &Value, d: &mut Value, iot_loc
     let label = band_name(band);
     let r = inform_radio_mut(d, band).ok_or_else(|| format!("this AP has no {label} radio"))?;
     let caps = RadioCaps::of(r, &e.reported);
-    if let Some(ht) = int_field(rp, "ht", 20, 320)? {
-        if !band_widths(band).contains(&ht) || ht > caps.max_width {
+    let available = |w: i64| band_widths(band).contains(&w) && w <= caps.max_width;
+    let was_auto = r["apctl_width_auto"].as_bool() == Some(true);
+    let (ht_before, most_before) = (num(&r["ht"]), num(&r["apctl_width_max"]));
+    let given_ht = int_field(rp, "ht", 20, 320)?;
+    if let Some(ht) = given_ht {
+        if !available(ht) {
             return Err(format!("{label}: {ht} MHz is not available on this radio"));
         }
         r["ht"] = json!(ht);
+    }
+    // apctl's own: Channel AI may change this radio's width (see `channelai::set_channels`),
+    // up to the width chosen for it (`apctl_width_max`; the editor shows it as the width):
+    // the one set when that is turned on, or one given while it is (a plan's narrowing
+    // writes `ht`, not this, and is kept while no wider than it). Turned off, the radio
+    // goes back to the width chosen. The render reads neither, so the AP's config is as before.
+    copy_fields(rp, r, &[("apctl_width_auto", Bool)])?;
+    if r["apctl_width_auto"].as_bool() == Some(true) {
+        if let Some(most) = given_ht.or(if was_auto { most_before } else { None }).or(ht_before) {
+            r["apctl_width_max"] = json!(most);
+            let now = ht_before.filter(|w| was_auto && *w <= most).unwrap_or(most);
+            r["ht"] = json!(now);
+        }
+    } else {
+        if was_auto
+            && given_ht.is_none()
+            && let Some(most) = most_before.filter(|w| available(*w))
+        {
+            r["ht"] = json!(most);
+        }
+        if let Some(r) = r.as_object_mut() {
+            r.remove("apctl_width_max");
+        }
     }
     match &rp["channel"] {
         Value::Null => {}
@@ -1896,10 +1960,54 @@ fn radio_edit(e: &DeviceEdit, rp: &Value, before: &Value, d: &mut Value, iot_loc
     if band == "ng" && iot_lock && !same_channel(&r["channel"], inform_radio(before, band).map_or(&Value::Null, |x| &x["channel"])) && !same_channel(&r["channel"], &json!(6)) {
         return Err("the 2.4 GHz channel is locked by an SSID's IoT setting: it can only go to 6".into());
     }
-    copy_fields(rp, r, &[("tx_power_mode", Enum(&["auto", "high", "medium", "low", "custom", "disabled"]))])?;
+    let was_ai = r["apctl_power_auto"].as_bool() == Some(true);
+    let (before, before_most) = (num(&r["tx_power"]), num(&r["apctl_power_max"]));
+    copy_fields(rp, r, &[("tx_power_mode", Enum(&["auto", "high", "medium", "low", "custom", "disabled", CHANNEL_AI_POWER]))])?;
     let (lo, hi) = (caps.min_txpower, caps.max_txpower);
-    if let Some(tx) = int_field(rp, "tx_power", lo, hi).map_err(|_| format!("{label}: power must be {lo} to {hi} dBm"))? {
-        r["tx_power"] = json!(tx);
+    let given = int_field(rp, "tx_power", lo, hi).map_err(|_| format!("{label}: power must be {lo} to {hi} dBm"))?;
+    // Channel AI's power is a custom one that it may change (`apctl_power_auto`, see
+    // `channelai::set_channels`), up to the most given (`apctl_power_max`; the editor
+    // shows it as the power): it starts there, and an AP already under it keeps the
+    // power it has while that is no more. Any other mode chosen takes the power back.
+    let ai = match rp["tx_power_mode"].as_str() {
+        Some(m) => m == CHANNEL_AI_POWER,
+        None => was_ai,
+    };
+    if ai {
+        // An edit that leaves the power alone brings what is stored into the radio's range
+        // (which a firmware or country can narrow) rather than refuse.
+        let touched = given.is_some() || rp["tx_power_mode"].is_string();
+        if lo > hi {
+            return Err(format!("{label}: Channel AI needs a power of {lo} to {hi} dBm, and this radio's range is not known"));
+        }
+        let most = match (touched, given.or(if was_ai { before_most } else { None }).or(before)) {
+            (false, Some(m)) => m.clamp(lo, hi),
+            (_, Some(m)) if (lo..=hi).contains(&m) => m,
+            _ => return Err(format!("{label}: Channel AI needs the most power it may set, {lo} to {hi} dBm")),
+        };
+        let now = if was_ai { before.filter(|p| *p <= most && *p >= lo).unwrap_or(most) } else { most };
+        r["tx_power_mode"] = json!("custom");
+        r["tx_power"] = json!(now);
+        r["apctl_power_auto"] = json!(true);
+        r["apctl_power_max"] = json!(most);
+    } else {
+        // Leaving Channel AI with no power given: the most chosen, which the editor showed
+        // as its power, not the one Channel AI had lowered it to.
+        match given {
+            Some(tx) => r["tx_power"] = json!(tx),
+            None if was_ai && !rp["tx_power_mode"].is_null() => {
+                if let Some(most) = before_most {
+                    r["tx_power"] = json!(most);
+                }
+            }
+            None => {}
+        }
+        if !rp["tx_power_mode"].is_null()
+            && let Some(r) = r.as_object_mut()
+        {
+            r.remove("apctl_power_auto");
+            r.remove("apctl_power_max");
+        }
     }
     copy_fields(rp, r, &[("min_rssi_enabled", Bool), ("min_rssi", Int(-90, -67))])?;
     // The render sends both only to a radio with the interference blocker.
@@ -2602,6 +2710,92 @@ mod tests {
     }
 
     #[test]
+    fn whether_channel_ai_may_change_a_radios_width_is_kept_with_it() {
+        let mut s = state();
+        let what = dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": true }] })).unwrap();
+        assert!(what.contains("apctl_width_auto"), "{what}");
+        let r = &s["devices"][0]["radio_table"][1];
+        assert_eq!((&r["radio"], &r["apctl_width_auto"]), (&json!("na"), &json!(true)));
+        assert_eq!(radio_view(&s, r, &Value::Null)["apctl_width_auto"], json!(true));
+        assert!(dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": "yes" }] })).is_err());
+        // The width chosen is kept apart (a plan's narrowing writes `ht`, not it), and the
+        // editor shows it, with the width set now beside it: set when turned on, or when a
+        // width is given while it is; a plan's narrower one is kept while no wider.
+        let r = |s: &Value| s["devices"][0]["radio_table"][1].clone();
+        let shown = |s: &Value| { let v = radio_view(s, &r(s), &Value::Null); (v["ht"].clone(), v.get("ht_now").cloned(), r(s)["ht"].clone()) };
+        assert_eq!(r(&s)["apctl_width_max"], json!(80));
+        s["devices"][0]["radio_table"][1]["ht"] = json!(40);
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "min_rssi_enabled": true }] })).unwrap();
+        assert_eq!(shown(&s), (json!(80), Some(json!(40)), json!(40)), "a plan's 40 is not the width chosen");
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "ht": 80 }] })).unwrap();
+        assert_eq!(shown(&s), (json!(80), Some(json!(40)), json!(40)), "the plan's 40 kept: no wider than 80");
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "ht": 20 }] })).unwrap();
+        assert_eq!(shown(&s), (json!(20), Some(json!(20)), json!(20)), "a width chosen under it brings it down");
+        // Turned off: back to the width chosen, which goes.
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "ht": 80 }] })).unwrap();
+        s["devices"][0]["radio_table"][1]["ht"] = json!(40);
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": false }] })).unwrap();
+        assert_eq!((r(&s).get("apctl_width_max"), &r(&s)["ht"]), (None, &json!(80)));
+        assert_eq!(shown(&s).1, None);
+        // A fixed channel a plan set at the narrower width, not legal at the width put back:
+        // auto (one that is, kept); the edit is not refused.
+        for (ch, to) in [(48, json!(48)), (140, json!("auto"))] {
+            dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": true }] })).unwrap();
+            s["devices"][0]["radio_table"][1]["ht"] = json!(20);
+            s["devices"][0]["radio_table"][1]["channel"] = json!(ch);
+            dev(&mut s, json!({ "radios": [{ "radio": "na", "apctl_width_auto": false, "channel": ch }] })).unwrap();
+            assert_eq!((&r(&s)["ht"], &r(&s)["channel"]), (&json!(80), &to), "{ch}");
+        }
+    }
+
+    #[test]
+    fn channel_ais_power_mode_keeps_the_power_set_and_another_mode_takes_it_back() {
+        let mut s = state();
+        let r = |s: &Value| s["devices"][0]["radio_table"][1].clone();
+        let view = |s: &Value| radio_view(s, &r(s), &Value::Null);
+        let shown = |s: &Value| (view(s)["tx_power_mode"].clone(), view(s)["tx_power"].clone(), view(s)["tx_power_now"].clone());
+        // From auto it needs the most it may set; from a custom power it takes that as it.
+        assert!(dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai" }] })).unwrap_err().contains("most power"));
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "custom", "tx_power": 9 }] })).unwrap();
+        let what = dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai" }] })).unwrap();
+        assert!(what.contains("apctl_power_auto") && what.contains("apctl_power_max"), "{what}");
+        assert_eq!((&r(&s)["tx_power_mode"], &r(&s)["tx_power"], &r(&s)["apctl_power_auto"], &r(&s)["apctl_power_max"]), (&json!("custom"), &json!(9), &json!(true), &json!(9)));
+        assert_eq!(shown(&s), (json!("channel_ai"), json!(9), json!(9)));
+        // Channel AI lowered it to 8: a higher most keeps the power it has, a lower one
+        // under it brings it down; another field leaves both.
+        s["devices"][0]["radio_table"][1]["tx_power"] = json!(8);
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power": 20 }] })).unwrap();
+        assert_eq!(shown(&s), (json!("channel_ai"), json!(20), json!(8)));
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "min_rssi_enabled": true, "tx_power_mode": "channel_ai", "tx_power": 20 }] })).unwrap();
+        assert_eq!(shown(&s), (json!("channel_ai"), json!(20), json!(8)));
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power": 7 }] })).unwrap();
+        assert_eq!(shown(&s), (json!("channel_ai"), json!(7), json!(7)));
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "auto" }] })).unwrap();
+        assert_eq!((shown(&s).0, r(&s).get("apctl_power_auto"), r(&s).get("apctl_power_max")), (json!("auto"), None, None));
+        // The radio's range narrowed under the most chosen (a firmware or country): an edit
+        // that leaves the power alone brings it into range.
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai", "tx_power": 26 }] })).unwrap();
+        s["devices"][0]["radio_table"][1]["max_txpower"] = json!(23);
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "min_rssi_enabled": true }] })).unwrap();
+        assert_eq!((shown(&s), &r(&s)["min_rssi_enabled"]), ((json!("channel_ai"), json!(23), json!(23)), &json!(true)));
+        s["devices"][0]["radio_table"][1]["max_txpower"] = json!(26);
+        // A range the radio's record and its report make upside down: refused, not a panic.
+        s["devices"][0]["radio_table"][1]["max_txpower"] = json!(5);
+        assert!(dev(&mut s, json!({ "radios": [{ "radio": "na", "min_rssi_enabled": false }] })).unwrap_err().contains("not known"));
+        s["devices"][0]["radio_table"][1]["max_txpower"] = json!(26);
+        // To a custom power with none given (the editor's shown unchanged): the most chosen,
+        // not the one Channel AI had lowered it to; one given is taken.
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai", "tx_power": 20 }] })).unwrap();
+        s["devices"][0]["radio_table"][1]["tx_power"] = json!(8);
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "custom" }] })).unwrap();
+        assert_eq!((shown(&s).0, shown(&s).1), (json!("custom"), json!(20)));
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "channel_ai" }] })).unwrap();
+        s["devices"][0]["radio_table"][1]["tx_power"] = json!(8);
+        dev(&mut s, json!({ "radios": [{ "radio": "na", "tx_power_mode": "custom", "tx_power": 11 }] })).unwrap();
+        assert_eq!(shown(&s).1, json!(11));
+    }
+
+    #[test]
     fn ap_edits_are_checked_against_the_radio_and_country() {
         let mut s = state();
         let what = dev(&mut s, json!({ "name": "Hallway", "led_override": "off", "radios": [{ "radio": "na", "channel": 100, "tx_power_mode": "custom", "tx_power": 12 }] })).unwrap();
@@ -2774,7 +2968,7 @@ mod tests {
         assert_eq!(radio_view(&s, &json!({ "radio": "na", "ht": "40" }), &Value::Null)["ht"], json!(40), "a width stored as text is sent as a number");
         s["setting"].as_array_mut().unwrap().retain(|x| x["key"] != "radio_ai");
         // So is the channel Channel AI or a plan would set.
-        crate::channelai::set_channels(&mut s, "na", &[(AP1.parse().unwrap(), 153)], &HashSet::new()).unwrap();
+        crate::channelai::set_channels(&mut s, "na", &[crate::channelai::Move::to(AP1.parse().unwrap(), 153)], &HashSet::new()).unwrap();
         assert_eq!(s["devices"][0]["radio_table"][1]["channel"], 153);
     }
 

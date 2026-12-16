@@ -28,6 +28,8 @@ import type { Radio } from "../components/insights/shared";
 import { ThreatList } from "../components/ThreatList";
 import { RoamingView } from "../components/RoamingView";
 import {
+  DFS_INFO,
+  InfoLink,
   Meter,
   QueryState,
   Segmented,
@@ -235,11 +237,14 @@ function ChannelPlan({
         <b>Channel plan, {bandName(band)}</b>
         <span className="spacer" />
         {band === "na" && (
-          <Toggle
-            value={dfs}
-            onChange={setDfs}
-            label="Consider DFS channels"
-          />
+          <span className="with-info">
+            <Toggle
+              value={dfs}
+              onChange={setDfs}
+              label="Consider DFS channels"
+            />
+            <InfoLink href={DFS_INFO} label="What DFS channels are" />
+          </span>
         )}
       </div>
       <p className="muted small">
@@ -275,26 +280,55 @@ function ChannelPlan({
                         <span className="muted small">
                           {" "}
                           / {r?.bw ?? p.width} MHz
+                          {p.tx_power !== null && ` · ${p.tx_power} dBm`}
                         </span>
                       </td>
                       <td>{p.current_score}</td>
-                      <td className="nowrap">
-                        {p.change && p.not_allowed ? (
-                          <b className="suggest">
-                            → {p.suggested_channel}{" "}
-                            <span className="muted small">
-                              (now on a channel it may not use)
-                            </span>
-                          </b>
-                        ) : p.change ? (
-                          <b className="suggest">
-                            → {p.suggested_channel}{" "}
-                            <span className="muted small">
-                              (score {p.suggested_score})
-                            </span>
-                          </b>
-                        ) : (
-                          <span className="muted">keep</span>
+                      <td>
+                        <div className="nowrap">
+                          {p.change && p.not_allowed ? (
+                            <b className="suggest">
+                              → {p.suggested_channel}{" "}
+                              <span className="muted small">
+                                (now on a channel it may not use)
+                              </span>
+                            </b>
+                          ) : p.change ? (
+                            <b className="suggest">
+                              → {p.suggested_channel}
+                              {p.suggested_width !== p.width &&
+                                ` / ${p.suggested_width} MHz`}{" "}
+                              <span className="muted small">
+                                (score {p.suggested_score})
+                              </span>
+                            </b>
+                          ) : (
+                            <span className="muted">keep</span>
+                          )}
+                        </div>
+                        {p.suggested_power !== null && (
+                          <div className="small">
+                            <b className="suggest">
+                              power → {p.suggested_power} dBm
+                            </b>{" "}
+                            <span className="muted">({p.power_reason})</span>
+                          </div>
+                        )}
+                        {p.power_hint !== null && (
+                          <div
+                            className="muted small"
+                            title="Set its power mode to Channel AI in its radio settings for Channel AI to change it"
+                          >
+                            {p.power_hint} dBm would be better ({p.power_reason})
+                          </div>
+                        )}
+                        {p.width_hint !== null && (
+                          <div
+                            className="muted small"
+                            title="Tick “Channel AI may change the width” in its radio settings for Channel AI to change it"
+                          >
+                            {p.width_hint} MHz would be better
+                          </div>
                         )}
                       </td>
                       <td className="small">

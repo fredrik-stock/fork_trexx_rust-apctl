@@ -298,7 +298,8 @@ export interface ConfigPushed {
 export interface ChannelPlanRun {
   band?: string;
   trigger?: string;
-  changes?: { mac: Mac; name?: string | null; from?: number | null; to: number | null }[];
+  /** `width`: the width (MHz) it runs at after (older events lack it). */
+  changes?: { mac: Mac; name?: string | null; from?: number | null; to: number | null; width?: number | null; power?: number | null }[];
   applied?: boolean;
   error?: string | null;
 }
@@ -838,9 +839,26 @@ export interface PlanEntry {
   current_score: number;
   current_reasons: string[];
   suggested_channel: number;
+  /** The width (MHz) with the suggested channel: another than `width` only for an AP whose width is auto. */
+  suggested_width: number;
+  /** The width its settings run it at, which the one it reports (`width`) may differ from. */
+  set_width: number;
   suggested_score: number;
   suggested_reasons: string[];
   change: boolean;
+  /** This plan may change its width: set so in its radio settings, with widths suggested. */
+  width_auto: boolean;
+  /** For an AP whose width isn't auto: the width that would be better, when another than its own. */
+  width_hint: number | null;
+  /** Its transmit power now (dBm), when the plan weighs power. */
+  tx_power: number | null;
+  /** Channel AI may set its power: its power mode is Channel AI. */
+  power_auto: boolean;
+  /** For an AP whose power Channel AI sets: the power the plan sets, when another than now. */
+  suggested_power: number | null;
+  /** For any other AP: the power that would be better, when another than now. */
+  power_hint: number | null;
+  power_reason: string | null;
   /** Kept as is: excluded, on a wireless uplink, or being upgraded. */
   pinned: boolean;
   /** Its channel is not one Channel AI may use, so it moves regardless. */
@@ -2022,8 +2040,14 @@ export interface RadioSettings {
   ht: number;
   /** The width (MHz) it runs at: `ht`, capped by its band and by `caps.max_width`, so never wider than either. The server judges a fixed channel at it. */
   width: number;
+  /** For a width Channel AI may change: the width set now, which a plan may have narrowed (`ht` is then the width chosen, the most it may set). */
+  ht_now?: number;
+  /** As stored, but "channel_ai" for a radio whose power Channel AI sets (stored as a custom power). */
   tx_power_mode: string;
+  /** dBm; for Channel AI's power mode, the most it may set (the power it has is `tx_power_now`). */
   tx_power: number | string | null;
+  /** For Channel AI's power mode: the power the radio has now. */
+  tx_power_now?: number | null;
   min_rssi_enabled: boolean | null;
   min_rssi: number | null;
   hard_noise_floor_enabled: boolean | null;
@@ -2033,6 +2057,8 @@ export interface RadioSettings {
   antenna_id: number | null;
   loadbalance_enabled: boolean | null;
   maxsta: number | null;
+  /** apctl's own: Channel AI may change the width (never sent to the AP). */
+  apctl_width_auto: boolean | null;
   has_blocker: boolean;
   /** What the radio can do, from the AP's record (the power range also from its inform, else 1 to 30 dBm): the ranges the server checks an edit against. */
   caps: { min_txpower: number; max_txpower: number; max_width: number };
@@ -2157,7 +2183,8 @@ export interface ChannelPlanResult {
 }
 
 export interface ChannelAiStatus {
-  settings: { enabled: boolean; hour: number; minute: number; radios: string[]; dfs: boolean; exclude_devices: Mac[] };
+  /** `suggest_width`: plans weigh other 5 GHz widths (`widths`), applied to APs whose width is auto; `suggest_power` likewise power. */
+  settings: { enabled: boolean; hour: number; minute: number; radios: string[]; dfs: boolean; exclude_devices: Mac[]; suggest_width: boolean; widths: number[]; suggest_power: boolean; power_min: number };
   timezone: string | null;
   next_run: number | null;
   running: boolean;
@@ -2201,7 +2228,7 @@ export function useChannelAi() {
 }
 export const startScan = (band: string) => send<{ scanning: Mac[] }>("POST", "/api/rf/scan", { band });
 export const runChannelAi = (bands?: string[]) => send<{ started: boolean }>("POST", "/api/rf/channel-ai/run", { bands });
-export const applyChannelPlan = (band: string, changes: { mac: Mac; name: string | null; from: number | null; to: number }[]) =>
+export const applyChannelPlan = (band: string, changes: { mac: Mac; name: string | null; from: number | null; to: number; width: number | null; power: number | null }[]) =>
   send<{ applied: number }>("POST", "/api/rf/channel-plan/apply", { band, changes });
 export const saveChannelAi = (patch: Record<string, unknown>) => send<{ saved: boolean; what: string }>("PUT", "/api/rf/channel-ai", { patch });
 

@@ -238,6 +238,37 @@ export function useRunner(refresh: QueryKey[] = [], delay = 0) {
   return { busy, msg, setMsg, run };
 }
 
+/**
+ * An "i" icon linking to an explanation elsewhere (opened in a new tab), for a term
+ * the page names without explaining; `label` says what it explains.
+ */
+export function InfoLink({ href, label }: { href: string; label: string }) {
+  return (
+    <a
+      className="info-link"
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      aria-label={label}
+      title={label}
+    >
+      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+        <path
+          d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 15h-2v-6h2zm0-8h-2V7h2z"
+          fill="currentColor"
+          fillRule="evenodd"
+        />
+      </svg>
+    </a>
+  );
+}
+
+/** What DFS channels are, and how apctl treats them (the wiki's About DFS channels). */
+export const DFS_INFO = "https://github.com/trexx/rust-apctl/wiki/About-DFS-channels";
+
+/** Said of a control in shadow mode, where apctl never talks to the APs. */
+export const SHADOW_NOTE = "No effect in shadow mode.";
+
 /** An action's outcome line, or `why` actions are unavailable. */
 export function Outcome({
   msg,
@@ -656,7 +687,7 @@ const EVENTS: { [K in EventKind]: EventSpec<K> } = {
           : moves
               .map(
                 (m) =>
-                  `${m.name ?? names[m.mac] ?? m.mac} ${m.from ?? "?"} → ${m.to ?? "?"}`,
+                  `${m.name ?? names[m.mac] ?? m.mac} ${m.from ?? "?"} → ${m.to ?? "?"}${m.width ? ` (${m.width} MHz)` : ""}${m.power ? `, ${m.power} dBm` : ""}`,
               )
               .join(", ")
       }${moves.length > 0 && !d.applied ? ` (not applied${d.error ? `: ${d.error}` : ""})` : ""}`;

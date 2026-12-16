@@ -968,10 +968,19 @@
         "name": "Hall",
         "not_allowed": false,
         "pinned": false,
+        "power_auto": false,
+        "power_hint": null,
+        "power_reason": null,
+        "set_width": 80,
         "suggested_channel": 100,
+        "suggested_power": null,
         "suggested_reasons": [],
         "suggested_score": 0.0,
-        "width": 80
+        "suggested_width": 80,
+        "tx_power": null,
+        "width": 80,
+        "width_auto": false,
+        "width_hint": null
       },
       {
         "change": true,
@@ -988,10 +997,19 @@
         "name": "Attic",
         "not_allowed": false,
         "pinned": false,
+        "power_auto": false,
+        "power_hint": null,
+        "power_reason": null,
+        "set_width": 80,
         "suggested_channel": 52,
+        "suggested_power": null,
         "suggested_reasons": [],
         "suggested_score": 0.0,
-        "width": 80
+        "suggested_width": 80,
+        "tx_power": null,
+        "width": 80,
+        "width_auto": false,
+        "width_hint": null
       }
     ]
   },
@@ -1012,10 +1030,19 @@
         "name": "Hall",
         "not_allowed": false,
         "pinned": false,
+        "power_auto": false,
+        "power_hint": null,
+        "power_reason": null,
+        "set_width": 20,
         "suggested_channel": 11,
+        "suggested_power": null,
         "suggested_reasons": [],
         "suggested_score": 0.0,
-        "width": 20
+        "suggested_width": 20,
+        "tx_power": null,
+        "width": 20,
+        "width_auto": false,
+        "width_hint": null
       },
       {
         "change": false,
@@ -1027,10 +1054,19 @@
         "name": "Attic",
         "not_allowed": false,
         "pinned": false,
+        "power_auto": false,
+        "power_hint": null,
+        "power_reason": null,
+        "set_width": 20,
         "suggested_channel": 1,
+        "suggested_power": null,
         "suggested_reasons": [],
         "suggested_score": 0.0,
-        "width": 20
+        "suggested_width": 20,
+        "tx_power": null,
+        "width": 20,
+        "width_auto": false,
+        "width_hint": null
       }
     ]
   },
