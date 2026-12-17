@@ -259,6 +259,11 @@ impl Jobs {
         self.current.as_mut().filter(|j| j.mac == *mac)
     }
 
+    /// Whether the AP has an upgrade under way or waiting in the queue.
+    pub fn has(&self, mac: &Mac) -> bool {
+        self.current.iter().chain(&self.queue).any(|j| j.mac == *mac)
+    }
+
     /// Whether the AP's job is next to be sent (its command goes with its next
     /// inform whose config is current).
     pub fn queued_for(&self, mac: &Mac) -> bool {
@@ -326,6 +331,15 @@ impl Jobs {
         }
         let why = if j.state == JobState::Queued { NOT_TAKEN } else { TIMED_OUT };
         j.expires.is_some_and(|e| now > e).then_some((j.mac, why))
+    }
+
+    /// The AP's queued upgrade waits on something that ends by itself (a full scan under
+    /// way, see `fullscan::under_way`) at `now`: its turn gets its full wait from now, so
+    /// that it is not given up as not taken meanwhile.
+    pub fn hold(&mut self, mac: &Mac, now: Ts) {
+        if let Some(j) = self.current.as_mut().filter(|j| j.mac == *mac && j.state == JobState::Queued) {
+            j.expires = Some(j.expires.map_or(now + TURN_WAIT, |e| e.max(now + TURN_WAIT)));
+        }
     }
 
     pub fn cancel_queued(&mut self) -> usize {
@@ -871,6 +885,17 @@ mod tests {
         j.failed(&mac, why);
         assert!(j.current.is_none() && j.queue.len() == 1);
         assert_eq!(j.stopped.as_deref(), Some(format!("a failed: {NOT_TAKEN}").as_str()));
+        // Held (a full scan under way on b): its turn is kept open from each inform.
+        j.resume();
+        assert_eq!(j.expired(2000), None);
+        j.hold(&m("b"), 2500);
+        assert_eq!(j.current.as_ref().and_then(|c| c.expires), Some(2500 + TURN_WAIT));
+        j.hold(&m("b"), 2400);
+        assert_eq!(j.current.as_ref().and_then(|c| c.expires), Some(2500 + TURN_WAIT), "never shortened");
+        j.hold(&m("a"), 2900);
+        assert_eq!(j.current.as_ref().and_then(|c| c.expires), Some(2500 + TURN_WAIT), "another AP's");
+        assert_eq!(j.expired(2001 + TURN_WAIT), None);
+        j.current.as_mut().unwrap().expires = None;
         // Resumed, b gets a wait of its own; taking its turn in time sets the sent deadline.
         j.resume();
         assert_eq!(j.expired(5000), None);

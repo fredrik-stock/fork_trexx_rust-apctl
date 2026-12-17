@@ -39,7 +39,11 @@ import {
   Toggle,
   useUrlTab,
 } from "../components/common";
-import { ChannelAiPanel, PlanActions } from "../components/ChannelAi";
+import {
+  ChannelAiPanel,
+  ChannelAiRuns,
+  PlanActions,
+} from "../components/ChannelAi";
 import { placeTip } from "../components/tip";
 
 const AXIS = {
@@ -450,6 +454,7 @@ function Channels() {
             <ChannelPlan band="na" radios={radios} />
             <ChannelPlan band="ng" radios={radios} />
           </div>
+          <ChannelAiRuns />
         </>
       )}
     </QueryState>
@@ -531,7 +536,7 @@ function Environment() {
         </div>
         <p className="muted small">
           Neighbours come from the APs' background scans, which they run on
-          their own every so often, and from Scan now on the Channels tab
+          their own every so often, and from a quick or full scan on the Channels tab
           (active mode).
         </p>
       </div>

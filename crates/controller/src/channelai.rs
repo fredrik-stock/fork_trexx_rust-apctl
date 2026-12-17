@@ -13,6 +13,7 @@
 //! apctl honours it). The plan itself is apctl's own (see `channelplan`).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -34,7 +35,7 @@ pub struct Band {
     /// `scan-band` in the quick-scan command.
     scan_band: i64,
     /// `scan-bw`: the width scanned (MHz).
-    scan_width: i64,
+    pub scan_width: i64,
 }
 
 /// Bands Channel AI handles (6 GHz needs hardware apctl has not seen).
@@ -62,7 +63,7 @@ pub struct Scan {
     pub band: &'static str,
     pub started: Ts,
     /// The AP has reported `quickscan_scanning: true` since.
-    seen_scanning: bool,
+    pub seen_scanning: bool,
 }
 
 /// The `radio_ai` setting, as Channel AI uses it.
@@ -179,7 +180,8 @@ pub fn allowed(state: Option<&Value>, band: &str, dfs: bool) -> Option<Vec<i64>>
 
 /// APs whose channel on `band` a plan must not change: excluded in the
 /// setting, on a wireless uplink (moving them would cut them off), being
-/// upgraded, or (2.4 GHz) held on channel 6 by an SSID's IoT channel lock.
+/// upgraded, running a full scan (it applies no config meanwhile, see `fullscan`),
+/// or (2.4 GHz) held on channel 6 by an SSID's IoT channel lock.
 pub fn pinned(live: &Live, band: &str) -> HashSet<Mac> {
     let mut out: HashSet<Mac> = settings(live.state.as_deref()).exclude_devices.into_iter().collect();
     if band == "ng" {
@@ -189,6 +191,7 @@ pub fn pinned(live: &Live, band: &str) -> HashSet<Mac> {
     if let Some(j) = &live.firmware.current {
         out.insert(j.mac);
     }
+    out.extend(live.devices.keys().filter(|m| crate::fullscan::scanning(live, m)).copied());
     out
 }
 
@@ -200,14 +203,14 @@ fn spectrum_age(inform: &Value, band: &str) -> Option<i64> {
 
 /// Asks every AP that can to scan a band; returns the APs asked. Scans go out
 /// with each AP's next inform (see `actions`). An AP already scanning (either
-/// band) is left to finish: an AP keeps one scan's bookkeeping. Finished scans
+/// band, or a full scan) is left to finish: an AP keeps one scan's bookkeeping. Finished scans
 /// are cleared first, as nothing else clears them unless the status is polled.
 pub fn start_scans(live: &mut Live, band: &Band, now: Ts) -> Vec<Mac> {
     check_scans(live, now);
     let eligible: Vec<Mac> = live
         .devices
         .iter()
-        .filter(|(mac, d)| d.online && !live.scans.contains_key(mac))
+        .filter(|(mac, d)| d.online && !live.scans.contains_key(mac) && !crate::fullscan::scanning(live, mac))
         .filter_map(|(mac, _)| {
             let p = live.raw_informs.get(mac)?;
             let caps = p["wifi_caps2"].as_u64().unwrap_or(0);
@@ -241,13 +244,19 @@ pub fn check_scans(live: &mut Live, now: Ts) {
     });
 }
 
+/// Whether a scan is running whose results a plan must not weigh half made: a quick scan,
+/// or a full scan asked for or running (see `fullscan::under_way`).
+fn scans_running(live: &Live) -> bool {
+    !live.scans.is_empty() || live.full_scans.keys().any(|m| crate::fullscan::under_way(live, m))
+}
+
 /// Waits (up to the timeout) until no scan is running.
 async fn wait_for_scans(s: &AppState) {
     for _ in 0..(SCAN_TIMEOUT / 2 + 5) {
         {
             let mut live = s.live.write().unwrap();
             check_scans(&mut live, clock::now_ts());
-            if live.scans.is_empty() {
+            if !scans_running(&live) {
                 return;
             }
         }
@@ -648,6 +657,82 @@ pub async fn scan(State(s): State<AppState>, Json(b): Json<BandBody>) -> Result<
         return Err(ApiError::conflict("no online AP can scan this band, or each is scanning already"));
     }
     Ok(Json(json!({ "scanning": asked })))
+}
+
+/// POST /api/rf/full-scan: every AP that can measures both bands at every width
+/// (see `fullscan`); those that cannot are listed with why. Refused while Channel AI
+/// runs (its plan would weigh half-made results), as a quick scan is. Each AP's config
+/// is rendered for the command off the lock, as the dry run renders it.
+pub async fn full_scan(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    crate::api::require_active(&s, "this needs")?;
+    if RUNNING.load(Ordering::SeqCst) {
+        return Err(ApiError::conflict("Channel AI is running"));
+    }
+    let state = crate::api::current_state(&s)?;
+    let (candidates, mut refused) = {
+        let live = s.live.read().unwrap();
+        let (ok, refused) = crate::fullscan::candidates(&live);
+        // The installation ID the AP's config names comes from its last push, if apctl has it.
+        let ok: Vec<(Mac, Arc<Value>, Option<String>)> = ok
+            .into_iter()
+            .map(|(mac, p)| {
+                let previous = live.last_config.get(&mac).map(|c| c.system_cfg.clone()).filter(|c| !c.is_empty());
+                (mac, p, previous)
+            })
+            .collect();
+        (ok, refused)
+    };
+    let renderer = s.renderer.clone();
+    let rendered = tokio::task::spawn_blocking(move || {
+        candidates
+            .into_iter()
+            .map(|(mac, inform, previous)| {
+                let req = crate::dryrun::RenderRequest {
+                    state: &state,
+                    device_mac: &mac.to_string(),
+                    inform: Some(&inform),
+                    cfgversion: inform["cfgversion"].as_str().unwrap_or(""),
+                    previous_system_cfg: previous.as_deref(),
+                };
+                (mac, renderer(&req).map(|(_, system_cfg)| system_cfg))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("rendering for a full scan: {e}"))?;
+    let now = clock::now_ts();
+    let (asked, refused) = {
+        let mut live = s.live.write().unwrap();
+        if RUNNING.load(Ordering::SeqCst) {
+            return Err(ApiError::conflict("Channel AI is running"));
+        }
+        let mut asked = Vec::new();
+        for (mac, cfg) in rendered {
+            match cfg {
+                Ok(cfg) => match crate::fullscan::ask(&mut live, mac, cfg, now) {
+                    Ok(()) => asked.push(mac),
+                    Err(why) => refused.push((mac, why)),
+                },
+                Err(e) => {
+                    tracing::warn!("{mac}: no config for a full scan: {e:#}");
+                    refused.push((mac, "its config could not be made"));
+                }
+            }
+        }
+        let refused: Vec<Value> = refused
+            .into_iter()
+            .map(|(mac, why)| json!({ "mac": mac, "name": crate::series::ap_name_of(&live, &mac), "why": why }))
+            .collect();
+        (asked, refused)
+    };
+    if asked.is_empty() {
+        let why: Vec<String> = refused.iter().map(|r| format!("{} ({})", r["name"].as_str().or(r["mac"].as_str()).unwrap_or(""), r["why"].as_str().unwrap_or(""))).collect();
+        return Err(ApiError::conflict(if why.is_empty() { "no AP to scan".to_string() } else { format!("no AP can run a full scan now: {}", why.join(", ")) }));
+    }
+    for mac in &asked {
+        s.note(Event::device(now, EventKind::ApFullScanRequested, *mac, json!({}))).await;
+    }
+    Ok(Json(json!({ "scanning": asked, "refused": refused })))
 }
 
 #[derive(Deserialize)]
@@ -1114,6 +1199,25 @@ mod tests {
             assert!(set_channels(&mut s, "ng", &[Move::to(mac.parse().unwrap(), 11)], &HashSet::new()).unwrap_err().contains("IoT"), "{mac}");
         }
         set_channels(&mut s, "na", &[Move::to("02-00-00-00-00-01".parse().unwrap(), 36)], &HashSet::new()).unwrap();
+    }
+
+    #[test]
+    fn a_run_waits_for_a_full_scan_under_way_but_not_a_stuck_one() {
+        let mut live = Live::default();
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        assert!(!scans_running(&live));
+        let scan = |state| crate::fullscan::FullScan { asked: Some(1), sent: Some(1), started: None, results: None, ended: None, state };
+        for (state, waits) in [
+            (crate::fullscan::State::Asked, true),
+            (crate::fullscan::State::Scanning, true),
+            (crate::fullscan::State::Stuck, false),
+            (crate::fullscan::State::Done, false),
+        ] {
+            live.full_scans.insert(ap, scan(state));
+            assert_eq!(scans_running(&live), waits, "{state:?}");
+        }
+        live.scans.insert(ap, Scan { band: "na", started: 1, seen_scanning: false });
+        assert!(scans_running(&live), "a quick scan");
     }
 
     #[test]

@@ -67,7 +67,17 @@ export function FirmwarePanel() {
   const now = useNow();
   const [urlFor, setUrlFor] = useState<string | null>(null);
   const [url, setUrl] = useState("");
-  const { busy, msg, run } = useRunner([keys.firmware()]);
+  const { busy, msg, setMsg, run } = useRunner([keys.firmware()]);
+  // An outcome ("Queued.", or which APs were skipped and why) is said while the updates
+  // run, and cleared once they are done: the table then shows what each AP runs. An
+  // error stays until the next action.
+  const jobs = f.data?.jobs;
+  const updating = !!jobs && (!!jobs.current || jobs.queue.length > 0 || !!jobs.stopped);
+  const [wasUpdating, setWasUpdating] = useState(updating);
+  if (updating !== wasUpdating) {
+    setWasUpdating(updating);
+    if (!updating && msg?.ok) setMsg(null);
+  }
   if (!f.data) return <QueryNote q={f} panel />;
   const d = f.data;
   const canAct = !!active && !readOnly;

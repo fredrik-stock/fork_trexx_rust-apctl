@@ -339,7 +339,12 @@ export interface EventPayloads {
   /** The AP's notification. `exit_status`: its exit code as a number (left out when it sent none, or none that is a number). */
   ap_process_restarted: { proc?: string | null; exit_status?: number; caller?: string | null };
   ap_isolated: { heard_by?: Mac | null };
-  ap_scan_done: object;
+  ap_scan_done: { radio?: string };
+  /** `seconds`: from its start (as apctl asked for it, else as it was first seen running); `asked`: whether apctl asked for it. */
+  ap_full_scan_done: { asked?: boolean; seconds?: number };
+  ap_full_scan_stuck: { asked?: boolean; seconds?: number };
+  ap_full_scan_failed: { asked?: boolean; seconds?: number };
+  ap_full_scan_requested: object;
   /** Any other AP notification, as it came: `event_string` names it ("EVT_AP_…"). */
   ap_event: { event_string?: string; msg?: string };
   radio_changed: { radio?: string | null; from?: RadioLevels; to?: RadioLevels };
@@ -788,18 +793,46 @@ export interface RadioOverview {
   avg_client_signal: number | null;
 }
 
-/** One AP's latest channel scan of a band: utilisation and interference per channel, at the width it scanned. */
+/**
+ * Where an AP's full scan is: `asked` (not seen running yet), `scanning`, `stuck` (still marked running well after it should have
+ * ended: the AP applies no config until it is restarted), `done`, `not_started` (neither seen running nor with results in time), or
+ * `interrupted` (running when the AP went offline).
+ */
+export type FullScanState = "asked" | "scanning" | "stuck" | "done" | "not_started" | "interrupted";
+
+/**
+ * An AP's latest full scan; `asked` is null for one apctl found running (asked before a restart of apctl, or by another controller).
+ * `ended`: when it was over, given up, or its AP went offline; for one stuck, when its results came (no later ones are its).
+ */
+export interface FullScan {
+  asked: number | null;
+  /** When its command went out, with the AP's next inform reply. */
+  sent: number | null;
+  started: number | null;
+  results: number | null;
+  ended: number | null;
+  state: FullScanState;
+}
+
+/**
+ * One AP's latest channel scans of a band: utilisation and interference per channel and width, each with when the scan that measured it
+ * ran (`ts`: a width a later scan did not measure keeps an earlier scan's figures and time).
+ */
 export interface ChannelScan {
   mac: Mac;
   name: string | null;
   /** The channel and width it is on now. */
   channel: number | null;
   bw: number | null;
-  /** When the scan ran; null when it has not scanned the band. */
+  /** When its latest scan ran (the newest cell's `ts`); null when it has not scanned the band. */
   scanned_at: number | null;
-  cells: { channel: number; width: number | null; utilization: number | null; interference: number | null }[];
-  /** A Scan now of this band is under way. */
+  cells: { channel: number; width: number | null; utilization: number | null; interference: number | null; ts: number }[];
+  /** A quick scan of this band is under way. */
   scanning: boolean;
+  /** Its latest full scan, if apctl knows of one. */
+  full_scan: FullScan | null;
+  /** Why it cannot run a full scan now ("offline", "scanning already"...), if it cannot. */
+  full_scan_refusal: string | null;
 }
 
 /** GET /api/rf/spectrum: the APs' scans beside the band's 20 MHz channels (`allowed` by the site's country, `dfs` needing radar detection). */
@@ -1316,9 +1349,16 @@ export const useChannelPlan = (band: string, dfs: boolean, enabled = true) =>
     queryFn: getting<ChannelPlanResult>(`/api/rf/channel-plan${qs({ band, dfs: dfs ? "true" : undefined })}`),
   });
 
-/** The APs' latest channel scans of a band; they change only when an AP scans, which `ap_scan_done` refreshes. */
+/**
+ * The APs' latest channel scans of a band; they change only when an AP scans, which `ap_scan_done` and the full-scan events refresh.
+ * Polled while a full scan is asked for or running (about a minute): an AP that goes offline meanwhile ends it with no event of its own.
+ */
 export const useSpectrum = (band: string) =>
-  useQuery({ queryKey: keys.rfSpectrum(band), queryFn: getting<SpectrumView>(`/api/rf/spectrum${qs({ band })}`) });
+  useQuery({
+    queryKey: keys.rfSpectrum(band),
+    queryFn: getting<SpectrumView>(`/api/rf/spectrum${qs({ band })}`),
+    refetchInterval: (q) => (q.state.data?.aps.some((a) => a.full_scan?.state === "asked" || a.full_scan?.state === "scanning") ? 5_000 : false),
+  });
 
 /** The server's status; only the overview's counters need it to `poll`. */
 export const useStatus = (poll = false) =>
@@ -1835,11 +1875,15 @@ export function useLiveUpdates(): void {
           // rows commit (a page without Channel AI on screen, as the AP spacing panel, has nothing else to follow it). The status lists
           // the scan until a later full inform, polls while it does, and `useChannelAi` refetches the plan, neighbours and links once
           // it is done; only a status on screen reads `scanAnnounced`.
-          if (msg.kind === "ap_scan_done") {
+          // A full scan's end is one event for both bands; asked for, stuck or not started, it changes what the scan view says of the AP.
+          const fullScan = msg.kind.startsWith("ap_full_scan");
+          if (msg.kind === "ap_scan_done" || fullScan) {
             for (const key of [keys.rfPlan(), keys.rfRadios(), keys.rfNeighbors(), keys.rfLinks(), keys.rfSpectrum()]) invalidate(key, 5000, true);
             scanAnnounced = qc.getQueryCache().findAll({ queryKey: keys.channelAi(), type: "active" }).length > 0;
           }
-          if (msg.kind === "channel_plan" || msg.kind === "ap_scan_done") invalidate(keys.channelAi());
+          if (msg.kind === "channel_plan" || msg.kind === "ap_scan_done" || fullScan) invalidate(keys.channelAi());
+          // An AP gone or back: the scan view says whether it may scan, and ends a full scan it was running.
+          if (msg.kind === "ap_offline" || msg.kind === "ap_online") invalidate(keys.rfSpectrum(), 5000);
           if (msg.kind === "network_threat") invalidate(keys.threats(), 0, true);
           // Connected, gone, roamed, renamed, blocked: its page shows it. Several renames at once name no client: any page may.
           // A client apctl has no record of shows its block, lock and speed limit from their own query.
@@ -2232,6 +2276,9 @@ export function useChannelAi() {
   });
 }
 export const startScan = (band: string) => send<{ scanning: Mac[] }>("POST", "/api/rf/scan", { band });
+/** Asks every AP that can for a full scan (both bands, every width); `refused` lists those that cannot, with why. */
+export const startFullScan = () =>
+  send<{ scanning: Mac[]; refused: { mac: Mac; name: string | null; why: string }[] }>("POST", "/api/rf/full-scan", {});
 export const runChannelAi = (bands?: string[]) => send<{ started: boolean }>("POST", "/api/rf/channel-ai/run", { bands });
 export const applyChannelPlan = (band: string, changes: { mac: Mac; name: string | null; from: number | null; to: number; width: number | null; power: number | null }[]) =>
   send<{ applied: number }>("POST", "/api/rf/channel-plan/apply", { band, changes });

@@ -424,12 +424,25 @@ impl Active {
         // One read for what the reply needs: whether a command is queued; a
         // resend asked from the UI (the flag stays until the push is built);
         // the settings; the site's size; whether it is the AP's turn for a
-        // firmware upgrade. Writing only to take a command or an upgrade.
-        let (queued, force, state, n_devices, upgrade) = {
+        // firmware upgrade, or whether a full scan holds it. Writing only to
+        // take a command or an upgrade, or to keep a held one's turn open.
+        let (queued, force, state, n_devices, upgrade, held, stuck) = {
             let live = self.live.read().unwrap();
-            (live.commands.contains_key(&mac), live.reprovision.contains(&mac), live.state.clone(), live.devices.len(), live.firmware.queued_for(&mac))
+            // An upgrade waits out a full scan under way (its restart would cut it short;
+            // a stuck one it ends), its turn kept open meanwhile (below).
+            let upgrade = live.firmware.queued_for(&mac);
+            let held = upgrade && crate::fullscan::under_way(&live, &mac);
+            // One stuck applies no config until it restarts: its upgrade goes out first.
+            let stuck = upgrade && crate::fullscan::stuck(&live, &mac);
+            (live.commands.contains_key(&mac), live.reprovision.contains(&mac), live.state.clone(), live.devices.len(), upgrade && !held, held, stuck)
         };
-        if queued && let Some(cmd) = self.queued_command(mac, &server_time) {
+        if held {
+            self.live.write().unwrap().firmware.hold(&mac, ts);
+        }
+        if queued && let Some(cmd) = self.queued_command(ts, mac, payload, &server_time) {
+            return cmd;
+        }
+        if stuck && let Some(cmd) = self.firmware_turn(ts, mac, payload) {
             return cmd;
         }
         let Some(state) = state else {
@@ -476,8 +489,20 @@ impl Active {
     }
 
     /// The next queued command (restart, locate, kick...): it goes before anything else.
-    fn queued_command(&self, mac: Mac, server_time: &str) -> Option<Value> {
-        let mut cmd = crate::actions::next(&mut self.live.write().unwrap(), &mac)?;
+    fn queued_command(&self, ts: Ts, mac: Mac, payload: &Value, server_time: &str) -> Option<Value> {
+        let mut cmd = {
+            let mut live = self.live.write().unwrap();
+            let mut cmd = crate::actions::next(&mut live, &mac)?;
+            // A full scan's command to an AP whose inform shows one running would start a
+            // second: dropped, the one running taken as it (`fullscan::unsent_but_running`).
+            while cmd["cmd"] == "spectrum-scan" && crate::fullscan::reports_scanning(payload) {
+                tracing::info!("{mac}: running a full scan already, its command not sent");
+                crate::fullscan::taken_as_running(&mut live, &mac, ts);
+                cmd = crate::actions::next(&mut live, &mac)?;
+            }
+            crate::fullscan::sent(&mut live, &mac, &cmd, ts);
+            cmd
+        };
         cmd["server_time_in_utc"] = json!(server_time);
         tracing::info!("{mac}: sending {} {}", cmd["_type"], cmd["cmd"]);
         Some(cmd)
@@ -586,9 +611,10 @@ impl Active {
         })
     }
 
-    /// Once the AP's config is current and it is its turn (see
-    /// `Jobs::queued_for`, read with the rest of the reply's needs): the
-    /// firmware upgrade. An upgrade that cannot be sent fails at once.
+    /// Once the AP's config is current (or, its full scan stuck, it can apply
+    /// none) and it is its turn (see `Jobs::queued_for`, read with the rest of
+    /// the reply's needs): the firmware upgrade. An upgrade that cannot be sent
+    /// fails at once.
     fn firmware_turn(&self, ts: Ts, mac: Mac, payload: &Value) -> Option<Value> {
         let sent = {
             let mut live = self.live.write().unwrap();
@@ -1004,8 +1030,16 @@ mod tests {
         // An AP whose config is out of date gets the config first.
         let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
         assert_eq!(reply.unwrap().1["_type"], "setparam");
-        // Config current: now the upgrade.
+        // Config current, but a full scan under way: the upgrade waits it out.
+        let scan = |state| crate::fullscan::FullScan { asked: Some(1), sent: Some(1), started: Some(2), results: None, ended: None, state };
+        rig.live.write().unwrap().full_scans.insert(AP.parse().unwrap(), scan(crate::fullscan::State::Scanning));
         let (_, reply) = inform_as_ap(&rig, &ap_payload(&version), KEY, GCM_ZLIB).await;
+        assert_eq!(reply.unwrap().1["_type"], "noop");
+        assert!(rig.live.read().unwrap().firmware.current.as_ref().is_some_and(|j| j.expires.is_some()), "its turn kept open");
+        // A stuck one does not hold it (its restart is what ends it): now the upgrade, even
+        // with a config push waiting (an AP scanning applies none).
+        rig.live.write().unwrap().full_scans.insert(AP.parse().unwrap(), scan(crate::fullscan::State::Stuck));
+        let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
         let reply = reply.unwrap().1;
         assert_eq!((reply["_type"].as_str(), reply["version"].as_str(), reply["md5sum"].as_str()), (Some("upgrade"), Some("8.8.12.20200"), Some("abc")));
         assert_eq!(reply["url"], "https://fw-download.example/U6M-8.8.12.bin");
@@ -1026,16 +1060,48 @@ mod tests {
         {
             let mut live = rig.live.write().unwrap();
             crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "set-locate" }));
+            crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "spectrum-scan", "spectrum-cfg": "" }));
             crate::actions::queue(&mut live, ap, json!({ "_type": "reboot", "reboot_type": "soft" }));
+            let f = crate::fullscan::FullScan { asked: Some(1), sent: None, started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
+            live.full_scans.insert(ap, f);
         }
         let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
         let reply = reply.unwrap().1;
         assert_eq!((reply["_type"].as_str(), reply["cmd"].as_str()), (Some("cmd"), Some("set-locate")));
         assert!(reply["server_time_in_utc"].is_string());
+        assert_eq!(rig.live.read().unwrap().full_scans[&ap].sent, None, "the full scan's command not sent yet");
+        let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
+        assert_eq!(reply.unwrap().1["cmd"], "spectrum-scan");
+        assert!(rig.live.read().unwrap().full_scans[&ap].sent.is_some(), "its results count from now");
         let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
         assert_eq!(reply.unwrap().1["reboot_type"], "soft");
         let (_, reply) = inform_as_ap(&rig, &ap_payload("1111111111111111"), KEY, GCM_ZLIB).await;
         assert_eq!(reply.unwrap().1["_type"], "setparam");
+    }
+
+    #[tokio::test]
+    async fn a_full_scans_command_is_not_sent_to_an_ap_running_one() {
+        let Some(_) = fixtures() else { return };
+        let rig = rig(true, None);
+        let ap: Mac = AP.parse().unwrap();
+        {
+            let mut live = rig.live.write().unwrap();
+            crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "spectrum-scan", "spectrum-cfg": "" }));
+            crate::actions::queue(&mut live, ap, json!({ "_type": "cmd", "cmd": "set-locate" }));
+            let f = crate::fullscan::FullScan { asked: Some(1), sent: None, started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
+            live.full_scans.insert(ap, f);
+        }
+        // The inform it would go with shows a full scan running (the AP's own): dropped, the next sent.
+        let mut p = ap_payload("1111111111111111");
+        p["spectrum_scanning"] = json!(true);
+        let (_, reply) = inform_as_ap(&rig, &p, KEY, GCM_ZLIB).await;
+        assert_eq!(reply.unwrap().1["cmd"], "set-locate");
+        let live = rig.live.read().unwrap();
+        assert!(!live.commands.contains_key(&ap), "the scan's command gone");
+        let f = &live.full_scans[&ap];
+        assert_eq!(f.sent, None, "not sent: the one running is taken as it");
+        assert_eq!(f.state, crate::fullscan::State::Scanning, "from the reply, whether or not the engine reads the inform");
+        assert!(f.started.is_some());
     }
 
     #[tokio::test]
