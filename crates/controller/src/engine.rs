@@ -4746,6 +4746,32 @@ mod tests {
     }
 
     #[test]
+    fn a_full_scan_as_a_u6_mesh_runs_it_ends_with_one_event() {
+        // Prod, 2026-12-19 (U6-Mesh 8.8.16): the command goes with the reply to the inform at
+        // 10_000; the AP sends none while it scans; the first after, 44 s on, dates every
+        // radio's results the second the command went out.
+        let mut h = harness();
+        let ap: Mac = AP1.parse().unwrap();
+        let feed = |h: &mut Harness, ts: Ts, age: i64| {
+            let mut p = inform(AP1, 1000 + ts, &[]);
+            p["spectrum_scanning"] = json!(false);
+            p["radio_table"] = json!([
+                { "radio": "ng", "spectrum_table_time": age, "spectrum_table": [{ "channel": 1, "width": 20, "utilization": 1 }] },
+                { "radio": "na", "spectrum_table_time": age, "spectrum_table": [{ "channel": 36, "width": 80, "utilization": 1 }] },
+            ]);
+            h.engine.handle(Input::Inform { ts, payload: p });
+        };
+        feed(&mut h, 9_990, 5_000);
+        let f = crate::fullscan::FullScan { asked: Some(9_995), sent: Some(10_000), started: None, results: None, ended: None, state: crate::fullscan::State::Asked };
+        h.live.write().unwrap().full_scans.insert(ap, f);
+        feed(&mut h, 10_000, 5_010);
+        events(&mut h);
+        feed(&mut h, 10_044, 44);
+        assert_eq!(events(&mut h), [("ap_full_scan_done", None)], "one event: no per-radio scan done");
+        assert_eq!(h.live.read().unwrap().full_scans[&ap].state, crate::fullscan::State::Done);
+    }
+
+    #[test]
     fn a_full_scan_runs_on_across_a_suspend_and_a_clock_set_ahead_moves_it() {
         let mut h = harness();
         let clocks = Clocks::on(&mut h.engine, 10_000);

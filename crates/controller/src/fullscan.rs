@@ -42,10 +42,12 @@ pub const STUCK_AFTER: Ts = 600;
 /// went out: it did not start.
 pub const NOT_STARTED_AFTER: Ts = 120;
 /// A radio's results are dated from the age the AP gives, to the second and a second or
-/// two off from one inform to the next. For a scan apctl asked for, results count as its
-/// once made more than `ROUNDING` after its command was sent: none made before, however
-/// fresh in the inform its reply carried the command, or dated a little later in the next
-/// (a scan's first results come many seconds after its start); none while it waits to be
+/// two off from one inform to the next, and from the scan's START: a U6-Mesh (8.8.16) sends
+/// no inform while its full scan runs (about 45 s), and the first after dates its results
+/// the second its command went out. For a scan apctl asked for, results count as its from
+/// `ROUNDING` before its command was sent, and only in an inform after the one whose reply
+/// carried it (that one shows what the AP had before; a scan of its own started just
+/// before cannot be over by then, a scan taking 16 s and more); none while it waits to be
 /// sent (a scan the AP runs on its own meanwhile is not this one). For one found running,
 /// whose start is not known, from `SLACK` before it was first seen. One asked for that the
 /// AP shows running before its command went out (on its own, or another controller's) is
@@ -105,7 +107,7 @@ impl FullScan {
     /// The earliest a radio's results can be this scan's (see `SLACK`).
     fn earliest(&self) -> Option<Ts> {
         match self.sent {
-            Some(s) => Some(s + ROUNDING + 1),
+            Some(s) => Some(s - ROUNDING),
             None => self.started.map(|s| s - SLACK),
         }
     }
@@ -303,7 +305,8 @@ pub fn observe(scans: &mut HashMap<Mac, FullScan>, mac: Mac, ts: Ts, inform: &Va
     // in once every radio has them; once it is over, having been seen running, one radio's
     // will do (another may keep results the scan did not renew). Never seen running, one
     // radio's could be a scan of the AP's own.
-    let since = |all| s.earliest().is_some_and(|e| results_since(inform, ts, e, all));
+    let after_sending = s.sent.is_none_or(|sent| ts > sent);
+    let since = |all| after_sending && s.earliest().is_some_and(|e| results_since(inform, ts, e, all));
     let done = since(running || s.started.is_none());
     if running {
         if s.started.is_none() {
@@ -528,12 +531,25 @@ mod tests {
     #[test]
     fn results_made_before_the_command_went_out_are_not_its() {
         // Its command goes out with the reply to the inform at 1000, which shows both radios'
-        // results just made (the AP's own scan); the next shows them a second later.
+        // results just made: what the AP had before, not this scan's.
         let mut s = asked(1000);
         assert!(observe(&mut s, mac(), 1000, &inform(false, 1000, &[1000, 1000])).is_empty());
-        assert!(observe(&mut s, mac(), 1010, &inform(false, 1010, &[1002, 1002])).is_empty(), "dated a little off");
         assert_eq!(s[&mac()].state, State::Asked);
-        assert_eq!(kinds(observe(&mut s, mac(), 1060, &inform(false, 1060, &[1040, 1045]))), [EventKind::ApFullScanDone]);
+        // Older ones in the next inform: not its either.
+        assert!(observe(&mut s, mac(), 1012, &inform(false, 1012, &[990, 990])).is_empty());
+        assert_eq!(s[&mac()].state, State::Asked);
+    }
+
+    #[test]
+    fn a_scan_is_dated_at_its_start_and_its_ap_silent_while_it_runs() {
+        // As a U6-Mesh on 8.8.16 does: no inform while it scans, and the first after dates
+        // the results of every radio the second the command went out (or one off).
+        let mut s = asked(1000);
+        let ev = observe(&mut s, mac(), 1044, &inform(false, 1044, &[1000, 999]));
+        assert_eq!(kinds(ev), [EventKind::ApFullScanDone]);
+        let f = &s[&mac()];
+        assert_eq!((f.started, f.results, f.ended), (None, Some(1044), Some(1044)));
+        assert!(f.covers(1000) && f.covers(999) && !f.covers(990));
     }
 
     #[test]
