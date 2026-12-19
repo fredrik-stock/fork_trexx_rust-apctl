@@ -12,6 +12,7 @@ mod alerts;
 mod api;
 mod auth;
 mod backup;
+mod capture_tls;
 mod channelai;
 mod channelplan;
 mod clock;
@@ -24,8 +25,10 @@ mod insights;
 mod logevents;
 mod model;
 mod newsite;
+mod packetcap;
 mod ratelimit;
 mod series;
+mod serving;
 mod settings;
 mod shadow;
 mod site;
@@ -316,6 +319,22 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     backup::apply_pending(&backups);
     let (store, writer) = store::Store::open(&data_dir)?;
     let live: SharedLive = Default::default();
+    // Packet captures (active mode): uploaded over TLS on the inform port, the key made once.
+    let captures_dir = data_dir.join("captures");
+    let capture_tls = if active {
+        match capture_tls::tls(&data_dir) {
+            Ok(t) => {
+                live.write().unwrap().captures = packetcap::load(&captures_dir);
+                Some(t)
+            }
+            Err(e) => {
+                tracing::warn!("no packet captures: their upload certificate could not be made: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let (live_tx, _) = broadcast::channel(4096);
     let (in_tx, in_rx) = mpsc::channel::<Input>(10_000);
 
@@ -403,9 +422,16 @@ async fn serve(args: ServeArgs) -> Result<u8> {
         engine_loop(in_rx, &closing, &drained, |input| engine.handle(input));
     })?;
 
+    // Where the APs upload their captures: the inform port, over TLS, at the address each
+    // reports informing to (this one, as the configs name it, for one that reports none).
+    let uploads = capture_tls.as_ref().map(|(_, pin)| {
+        let host = packetcap::url_host(&controller.host);
+        Arc::new(capture_tls::Uploads { dir: captures_dir.clone(), base: format!("https://{host}:{}", controller.inform_port), pin: pin.clone() })
+    });
     if let Some(socket) = inform_socket {
         let active_state = active::Active::new(&store, writer.clone(), live.clone(), keys.clone(), in_tx.clone(), controller, proxies.clone())?;
-        start_active(Arc::new(active_state), &live, inform_at.as_ref().map(|(host, _)| host.as_str()), socket, inform_listen, stun_listen).await;
+        let tls = capture_tls.map(|(acceptor, _)| (acceptor, capture_tls::UploadState { live: live.clone(), engine: in_tx.clone(), dir: captures_dir }));
+        start_active(Arc::new(active_state), &live, inform_at.as_ref().map(|(host, _)| host.as_str()), socket, inform_listen, stun_listen, tls).await?;
     }
 
     let auth = Arc::new(auth::Auth::new(users, &store, writer.clone(), proxies)?);
@@ -420,9 +446,10 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     let state = api::AppState::new(api::AppStateInner {
         backups, active, writer: writer.clone(), store, vendors, renderer, auth, engine: in_tx.clone(), live, tx: api::live_json(&live_tx), started: clock::now_ts(),
         source: source_desc, inform_url, syslog_listen: syslog_listen.map(|a| a.port()), keys, memo: Default::default(), clock: api_clock, threats: threat_state,
-        exit: Default::default(),
+        exit: Default::default(), uploads,
     });
     channelai::schedule(state.clone());
+    packetcap::spawn_prune(state.clone());
     series::Memo::spawn_sweep(state.clone());
     ratelimit::spawn(state.clone());
     adopt::spawn(state.clone());
@@ -432,7 +459,7 @@ async fn serve(args: ServeArgs) -> Result<u8> {
     // forever: it is given `SHUTDOWN_GRACE` after the signal, then the exit goes
     // on without it. (An upgraded live socket does not hold it up.)
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let serving = axum::serve(listener.tap_io(keep_alive), app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async {
+    let serving = serving::serve(listener.tap_io(keep_alive), app, serving::WEB_HEADERS, async {
         let _ = stopped.await;
     });
     let grace = async {
@@ -447,15 +474,11 @@ async fn serve(args: ServeArgs) -> Result<u8> {
         let _ = stop.send(());
         tokio::time::sleep(SHUTDOWN_GRACE).await;
     };
-    let served = tokio::select! {
-        served = serving.into_future() => served,
-        () = grace => {
-            tracing::info!("open connections not closed after {}s: exiting without them", SHUTDOWN_GRACE.as_secs());
-            Ok(())
-        }
-    };
+    tokio::select! {
+        () = serving => {}
+        () = grace => tracing::info!("open connections not closed after {}s: exiting without them", SHUTDOWN_GRACE.as_secs()),
+    }
     finish(writer, drain).await;
-    served.context("serving the web UI")?;
     Ok(state.exit.status().unwrap_or(0))
 }
 
@@ -630,7 +653,12 @@ pub(crate) fn random_hex<const N: usize>() -> String {
 /// Active mode's servers: STUN (`inform_host`, `--inform-url`'s host, is the
 /// address its answers give), and the APs' informs on `inform_socket`, bound to `inform_listen`.
 /// STUN that cannot be served is only a warning.
-async fn start_active(state: Arc<active::Active>, live: &SharedLive, inform_host: Option<&str>, inform_socket: tokio::net::TcpListener, inform_listen: SocketAddr, stun_listen: SocketAddr) {
+/// Answers the APs: STUN, and informs on `inform_socket`; with `tls`, the packet captures'
+/// uploads too, on the same port (see `capture_tls`).
+async fn start_active(
+    state: Arc<active::Active>, live: &SharedLive, inform_host: Option<&str>, inform_socket: tokio::net::TcpListener, inform_listen: SocketAddr, stun_listen: SocketAddr,
+    tls: Option<(tokio_rustls::TlsAcceptor, capture_tls::UploadState)>,
+) -> Result<()> {
     let advertised = match inform_host {
         Some(h) => advertised_ip(h).await,
         None => None,
@@ -640,11 +668,15 @@ async fn start_active(state: Arc<active::Active>, live: &SharedLive, inform_host
     }
     let inform_app = inform_router(state, BODY_TIMEOUT, BODIES_IN_FLIGHT, INFORMS_IN_FLIGHT);
     tracing::warn!("ACTIVE MODE: answering AP informs on http://{inform_listen}/inform and pushing config");
-    tokio::spawn(async move {
-        if let Err(e) = axum::serve(inform_socket.tap_io(keep_alive), inform_app.into_make_service_with_connect_info::<SocketAddr>()).await {
-            tracing::error!("inform server stopped: {e}");
-        }
-    });
+    let Some((acceptor, uploads)) = tls else {
+        tokio::spawn(serving::serve(inform_socket.tap_io(keep_alive), inform_app, serving::AP_HEADERS, std::future::pending()));
+        return Ok(());
+    };
+    let (plain, secure) = capture_tls::split(inform_socket, acceptor, keep_alive)?;
+    tracing::info!("packet captures are uploaded on https://{inform_listen}");
+    tokio::spawn(serving::serve(plain, inform_app, serving::AP_HEADERS, std::future::pending()));
+    tokio::spawn(serving::serve(secure, capture_tls::router(uploads), serving::AP_HEADERS, std::future::pending()));
+    Ok(())
 }
 
 /// How long an inform's body may take to arrive: an AP sends its own in a moment (its
