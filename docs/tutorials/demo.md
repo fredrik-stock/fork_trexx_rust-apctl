@@ -46,7 +46,7 @@ target/release/apctl --version
 ```
 
 ```text
-controller 0.27.2
+controller 0.28.0
 ```
 
 (Your version may be newer.)
