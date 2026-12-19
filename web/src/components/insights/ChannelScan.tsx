@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { keys, startFullScan, startScan, useActive, useCanEdit, useSpectrum } from "../../api";
 import type { ChannelScan as ApScan, Neighbor, SpectrumView } from "../../api";
 import { ago, band as bandName, useNow } from "../../format";
@@ -171,10 +172,17 @@ function ScanRows({ ap, view, now }: { ap: ApScan; view: SpectrumView; now: numb
 function ScanButtons({ band, view }: { band: string; view: SpectrumView }) {
   const canEdit = useCanEdit();
   const active = useActive();
-  const { busy, msg, run } = useRunner([keys.channelAi(), keys.rfSpectrum()]);
-  if (!canEdit) return null;
+  const { busy, msg, setMsg, run } = useRunner([keys.channelAi(), keys.rfSpectrum()]);
   const scanning = view.aps.some((a) => a.scanning);
   const full = view.aps.some(fullScanRunning);
+  // The note saying scans started goes once they are over (an error stays).
+  const running = scanning || full;
+  const [wasRunning, setWasRunning] = useState(running);
+  if (running !== wasRunning) {
+    setWasRunning(running);
+    if (!running && msg?.ok) setMsg(null);
+  }
+  if (!canEdit) return null;
   // Why no AP may run a full scan, when none may (each AP's reason, "offline" and so on).
   const none = view.aps.length > 0 && view.aps.every((a) => a.full_scan_refusal !== null) && !full;
   const why = none ? view.aps.map((a) => `${a.name ?? a.mac}: ${a.full_scan_refusal}`).join("\n") : null;

@@ -98,3 +98,49 @@ test("the scan grid follows a full scan without an event, and a stuck AP holds n
   await expect(panel.getByRole("button", { name: "Full scan", exact: true })).toBeVisible();
   await expect(panel.getByRole("rowheader", { name: /Hall/ })).toContainText("full scan stuck: restart the AP");
 });
+
+test("the note that a full scan started goes once the scans are over", async ({ page }) => {
+  const now = Math.floor(Date.now() / 1000);
+  let full_scan: object | null = null;
+  // Active mode, so the buttons are offered.
+  await page.route("**/api/status", async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, json: { ...(await res.json()), mode: "active" } });
+  });
+  await page.route("**/api/rf/full-scan", (route) => {
+    full_scan = { asked: now, sent: null, started: null, results: null, ended: null, state: "asked" };
+    return route.fulfill({ json: { scanning: ["02:00:00:00:00:01"], refused: [] } });
+  });
+  await page.route("**/api/rf/spectrum?*", (route) =>
+    route.fulfill({
+      json: {
+        band: "na",
+        country: null,
+        channels: [36, 40, 44, 48].map((channel) => ({ channel, allowed: true, dfs: false })),
+        aps: [
+          {
+            mac: "02:00:00:00:00:01",
+            name: "Hall",
+            channel: 36,
+            bw: 80,
+            scanned_at: now - 120,
+            scanning: false,
+            cells: [{ channel: 36, width: 80, utilization: 10, interference: -95, ts: now - 120 }],
+            full_scan,
+            full_scan_refusal: full_scan && (full_scan as { state: string }).state === "asked" ? "scanning already" : null,
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto("/radios");
+  await page.getByRole("button", { name: "Environment", exact: true }).click();
+  const panel = page.locator(".panel").filter({ hasText: "Channel scan" });
+  await panel.getByRole("button", { name: "Full scan", exact: true }).click();
+  const note = panel.getByText("1 APs scanning all widths; the grid updates when they finish.");
+  await expect(note).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Full scan running…" })).toBeVisible();
+  full_scan = { asked: now, sent: now + 1, started: null, results: now + 45, ended: now + 45, state: "done" };
+  await expect(panel.getByRole("button", { name: "Full scan", exact: true })).toBeVisible({ timeout: 10_000 });
+  await expect(note).toHaveCount(0);
+});
