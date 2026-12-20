@@ -11,7 +11,7 @@ so the APs need no changes.
 
 ## Status
 As of 2026-12-01, rust-apctl is used in place of the official Unifi Network Controller for 
-managing my own access points.
+managing my own access points. Currently 2x wired U6-Meshes, usually on the latest or EA firmware.
 
 ## Features
 
@@ -27,8 +27,6 @@ managing my own access points.
   and SNMP
 - Adoption, firmware upgrades, device and client actions, a browser terminal on the APs
   (SSH), packet capture on the APs, and backups, encrypted with a key you provide
-
-Tested with U6-Mesh APs on firmware 8.8, against Network Application 10.6.
 
 | | |
 |---|---|
