@@ -40,9 +40,9 @@ These screenshots use mock data from `informdump demo` (see the
 [tutorial](docs/tutorials/demo.md)).
 
 ### Not supported yet
+Functionality I do not use, and thus can't or don't intend on validating.
 
-- **Wireless meshing.** apctl always sends the APs meshing off, whatever the imported
-  settings say. Don't switch a site whose APs mesh (or need to) over to apctl yet.
+- **Wireless meshing.** apctl always sends the APs meshing off.
 - A tagged management VLAN, guest portals, Hotspot 2.0, and 6 GHz / Wi-Fi 7 features.
 
 See [Compatibility](docs/reference/compatibility.md) for what apctl is tested with.
