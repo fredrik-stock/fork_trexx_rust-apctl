@@ -9,6 +9,10 @@ so the APs need no changes.
 
 ![Overview](docs/screenshots/overview.png)
 
+## Status
+As of 2026-12-01, rust-apctl is used in place of the official Unifi Network Controller for 
+managing my own access points.
+
 ## Features
 
 - Monitoring of APs, radios, networks and clients, with a year of history
