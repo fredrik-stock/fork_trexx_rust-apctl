@@ -87,6 +87,10 @@ pub struct AppStateInner {
     pub uploads: Option<Arc<crate::capture_tls::Uploads>>,
     /// apctl's own SSH key (active mode, which does not start without it).
     pub ssh_key: Option<Arc<crate::ssh::OwnKey>>,
+    /// The SSH sessions apctl's own commands on the APs run on.
+    pub ssh_runner: crate::sshrun::Runner,
+    /// Clients' last link-detail reads, shared by the pages asking for them.
+    pub link_reads: crate::linkdetail::Reads,
 }
 
 /// A request to end the process through its one exit (the engine's queue handled,
@@ -123,6 +127,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/setup", axum::routing::post(crate::auth::setup));
     // Routes that hand out secrets: withheld in read-only mode.
     let secret = axum::middleware::from_fn_with_state(state.clone(), crate::auth::withhold_in_read_only);
+    let by_page = axum::middleware::from_fn(crate::auth::asked_by_page);
     let protected = Router::new()
         .route("/api/status", get(status))
         .route("/api/devices", get(devices))
@@ -131,6 +136,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/clients/names", get(client_names))
         .route("/api/clients/{mac}", get(client))
         .route("/api/clients/{mac}/controls", get(client_controls))
+        // A read over SSH with the site's login: withheld in read-only mode, as the terminal is.
+        .route("/api/clients/{mac}/link", get(crate::linkdetail::get).route_layer(secret.clone()).route_layer(by_page.clone()))
         .route("/api/clients/{mac}/alias", axum::routing::put(set_alias))
         .route("/api/devices/pending", get(crate::adopt::pending))
         .route("/api/devices/adopt-ssh", axum::routing::post(crate::ssh::adopt))
@@ -1436,6 +1443,8 @@ pub(crate) mod tests {
             exit: Default::default(),
             uploads: None,
             ssh_key: None,
+            ssh_runner: Default::default(),
+            link_reads: Default::default(),
         });
         (state, engine_rx, dir)
     }
@@ -1881,6 +1890,7 @@ pub(crate) mod tests {
         assert_eq!(get(&app, "/api/settings/wlans/w1/passphrase").await.status(), StatusCode::FORBIDDEN);
         assert_eq!(get(&app, "/api/backups/file/apctl-0.1.0-20260101-000000.apb").await.status(), StatusCode::FORBIDDEN);
         assert_eq!(get(&app, "/api/captures/1/file").await.status(), StatusCode::FORBIDDEN, "packet data");
+        assert_eq!(get(&app, "/api/clients/00:11:22:33:44:01/link").await.status(), StatusCode::FORBIDDEN, "an SSH login to an AP");
         // With a login they are served (here: there are no settings yet).
         let (state, _engine, cookie, _dir) = logged_in();
         let app = router(state);
@@ -1966,6 +1976,16 @@ pub(crate) mod tests {
         // Reads need no header.
         let req = Request::get("/api/status").header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
         assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        // But those that log in to an AP do: a link from another site doesn't.
+        let ssh = |csrf: bool| {
+            let mut req = Request::get("/api/clients/00:11:22:33:44:01/link").header(header::COOKIE, &cookie);
+            if csrf {
+                req = req.header("x-requested-with", "apctl");
+            }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        assert_eq!(ssh(false).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(ssh(true).await.unwrap().status(), StatusCode::NOT_FOUND, "past the check: an unknown client");
     }
 
     #[tokio::test]

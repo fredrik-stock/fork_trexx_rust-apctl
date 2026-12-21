@@ -484,7 +484,8 @@ export const lockClient = (mac: Mac, ap: Mac | null) => send("POST", `/api/clien
 
 /** GETs JSON; `signal` (React Query's) cancels it when nothing needs the answer any more. */
 async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  return (await check(await fetch(path, { signal }))).json() as Promise<T>;
+  // The header every change has: the reads that log in to an AP need it too.
+  return (await check(await fetch(path, { signal, headers: { "X-Requested-With": "apctl" } }))).json() as Promise<T>;
 }
 
 /** A query function that GETs `path`. */
@@ -1489,6 +1490,65 @@ export const useClientNames = (): Names =>
 export const useClient = (mac: Mac) =>
   useQuery({ queryKey: keys.client(mac), queryFn: getting<ClientDetail>(`/api/clients/${mac}`) });
 
+/** A rate a client's frames used, with how many (a running total). */
+export interface LinkRate {
+  /** "HE MCS 9", "CCK 1 Mbps Long", "OFDM 6 Mbps". */
+  rate: string;
+  /** "256-QAM 5/6", for an MCS. */
+  modulation: string | null;
+  count: number;
+}
+
+/** A client's link as its AP's driver counts it (`apstats`): totals since it joined, and current values. */
+export interface Link {
+  /** The AP's interface it is on. */
+  vap: string;
+  tx_packets: number | null;
+  tx_bytes: number | null;
+  rx_packets: number | null;
+  rx_bytes: number | null;
+  tx_mpdu_tried: number | null;
+  tx_mpdu_ok: number | null;
+  /** Every resend of an MPDU to the client. */
+  tx_mpdu_retries: number | null;
+  /** Frames the AP gave up on. */
+  tx_failed: number | null;
+  rx_mpdu: number | null;
+  /** MPDUs the client sent again. */
+  rx_retries: number | null;
+  /** The rates used to the client (down) and by it (up): those used at all. */
+  tx_rates: LinkRate[];
+  rx_rates: LinkRate[];
+  avg_tx_kbps: number | null;
+  avg_rx_kbps: number | null;
+  last_tx_kbps: number | null;
+  last_rx_kbps: number | null;
+  /** The last period's packet error rate, percent. */
+  per: number | null;
+  /** The client's signal on each of the AP's antennas. */
+  chains: { chain: number; rssi: number; snr: number }[];
+  /** MHz. */
+  width: number | null;
+}
+
+export interface LinkDetail {
+  ap_mac: Mac;
+  /** When it was read, seconds since the epoch. */
+  at: number;
+  link: Link;
+}
+
+/** A client's link detail, read from its AP over SSH every 2 s while `enabled` (every 10 s while it can't be). */
+export const useLinkDetail = (mac: Mac, enabled: boolean) =>
+  useQuery({
+    queryKey: ["link-detail", mac],
+    queryFn: getting<LinkDetail>(`/api/clients/${mac}/link`),
+    enabled,
+    retry: false,
+    refetchInterval: (q) => (q.state.status === "error" ? 10_000 : 2_000),
+    refetchIntervalInBackground: false,
+  });
+
 /** A client's block, lock and own speed limit, from the settings. */
 export type ClientControls = Pick<ClientDetail, "blocked" | "locked_to" | "usergroup_id">;
 
@@ -2268,6 +2328,30 @@ export interface SiteSettings {
 }
 
 export const useSiteSettings = (enabled = true) => useQuery({ queryKey: keys.settings("site"), queryFn: getting<SiteSettings>("/api/settings/site"), enabled });
+
+/** Why apctl can't log in to the APs over SSH now (link detail, the terminal), as far as the page
+ *  can tell: `settings` when the site's settings are why. The server checks the same and more (the
+ *  AP's host key, its answer). */
+export interface SshRefusal {
+  why: string;
+  settings: boolean;
+}
+
+/** Why apctl can't use SSH on the APs now, if the page can tell; null while it doesn't know yet. */
+export function useSshRefusal(): SshRefusal | null {
+  const me = useMe().data;
+  const active = useActive();
+  const site = useSiteSettings(me?.read_only === false).data;
+  if (me?.read_only) return { why: "Needs a login that can change settings.", settings: false };
+  if (active === false) return { why: "Works in active mode.", settings: false };
+  const m = site?.mgmt;
+  if (!m) return null;
+  // As the server reads them (ssh::ssh_refused).
+  if (!m.x_ssh_enabled) return { why: "SSH to the APs is off in the site's settings.", settings: true };
+  if (!m.x_ssh_auth_password_enabled && !(m.apctl_ssh_key && site.ssh_key))
+    return { why: "Password logins to the APs are off, and apctl's key isn't on, in the site's settings.", settings: true };
+  return null;
+}
 export const useWlanSettings = () => useQuery({ queryKey: keys.settings("wlans"), queryFn: getting<WlanSettingsList>("/api/settings/wlans") });
 export const useDeviceSettings = (mac: Mac, enabled = true) =>
   useQuery({ queryKey: keys.settings("device", mac), queryFn: getting<DeviceSettings>(`/api/settings/devices/${mac}`), enabled });
