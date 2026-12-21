@@ -22,6 +22,7 @@ import {
 } from "../format";
 import { ApSpacing } from "../components/insights/ApSpacing";
 import { ChannelScan } from "../components/insights/ChannelScan";
+import { SpectrumAnalyser } from "../components/insights/SpectrumAnalyser";
 import { DeploymentDensity } from "../components/insights/DeploymentDensity";
 import { RadioPicker, centre } from "../components/insights/shared";
 import type { Radio } from "../components/insights/shared";
@@ -542,6 +543,9 @@ function Environment() {
       </div>
 
       <ChannelScan band={band} neighbors={heard} />
+
+      {/* Each band its own: a reading of one doesn't go on with the other's radio. */}
+      <SpectrumAnalyser key={band} band={band} radios={r.data ?? []} />
 
       <div className="panel">
         <div className="panel-head">

@@ -20,6 +20,8 @@ managing my own access points. Currently 2x wired U6-Meshes, usually on the late
   its failures to reach the controller and its radios' timeouts, each client's TCP
   round trips, and a live link detail per client (MCS used each way, resends, signal per
   antenna), read from its AP over SSH
+- A live spectrum analyser per AP radio, with a waterfall; on 5 GHz also of another 80 MHz
+  block, with clients staying connected
 - Events, browser alerts, a connection log with per-stage timings, and roaming analysis
 - AP syslog with full-text search
 - Neighbouring networks, channel planning, and Channel AI: nightly channel moves that can

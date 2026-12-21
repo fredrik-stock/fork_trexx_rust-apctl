@@ -198,6 +198,23 @@ pub fn pinned(live: &Live, band: &str) -> HashSet<Mac> {
     out
 }
 
+/// [`pinned`], and for a plan made now the APs the spectrum analyser reads: not scanned
+/// (see `start_scans`), and the block it shows kept. Not when a plan made before is
+/// applied: the analyser opened since doesn't undo it.
+pub fn pinned_for_plan(live: &Live, band: &str) -> HashSet<Mac> {
+    let mut out = pinned(live, band);
+    out.extend(live.devices.keys().filter(|m| crate::spectral::in_use(live, m)).copied());
+    out
+}
+
+/// A run's scans of a band: the APs asked to scan, and those the spectrum analyser kept
+/// from it. Those are pinned for the run's plan, the analyser closed by then or not: they
+/// have no new scan to plan from.
+fn run_scans(live: &mut Live, band: &Band, now: Ts) -> (Vec<Mac>, HashSet<Mac>) {
+    let analysed = live.devices.keys().filter(|m| crate::spectral::in_use(live, m)).copied().collect();
+    (start_scans(live, band, now), analysed)
+}
+
 /// How old (seconds) the AP's spectrum table for a band is: `spectrum_table_time`
 /// counts up from the last scan with every report.
 fn spectrum_age(inform: &Value, band: &str) -> Option<i64> {
@@ -213,7 +230,8 @@ pub fn start_scans(live: &mut Live, band: &Band, now: Ts) -> Vec<Mac> {
     let eligible: Vec<Mac> = live
         .devices
         .iter()
-        .filter(|(mac, d)| d.online && !live.scans.contains_key(mac) && !crate::fullscan::scanning(live, mac) && !live.captures.capturing(mac))
+        // Nor one the spectrum analyser is open on.
+        .filter(|(mac, d)| d.online && !live.scans.contains_key(mac) && !crate::fullscan::scanning(live, mac) && !live.captures.capturing(mac) && !crate::spectral::in_use(live, mac))
         .filter_map(|(mac, _)| {
             let p = live.raw_informs.get(mac)?;
             let caps = p["wifi_caps2"].as_u64().unwrap_or(0);
@@ -328,7 +346,7 @@ pub fn set_channels(state: &mut Value, band: &str, changes: &[Move], held: &Hash
             return Err(format!("{mac}: the 2.4 GHz channel is locked by an SSID's IoT setting"));
         }
         if held.contains(&mac) {
-            return Err(format!("{mac}: Channel AI keeps this AP's channel (excluded, on a wireless uplink or being upgraded)"));
+            return Err(format!("{mac}: Channel AI keeps this AP's channel (excluded, on a wireless uplink, being upgraded, scanning or capturing packets)"));
         }
         if new_width {
             if r["apctl_width_auto"].as_bool() != Some(true) {
@@ -449,7 +467,7 @@ async fn run(s: AppState, bands: Vec<String>, trigger: &'static str, _running: R
     // and each band's own wait below lasts until its scans are done.
     wait_for_scans(&s).await;
     for (band, b) in bands.iter().filter_map(|n| Some((n, Band::named(n)?))) {
-        let scanned = start_scans(&mut s.live.write().unwrap(), b, clock::now_ts());
+        let (scanned, analysed) = run_scans(&mut s.live.write().unwrap(), b, clock::now_ts());
         tracing::info!("channel AI ({trigger}): {} APs scanning {band}", scanned.len());
         wait_for_scans(&s).await;
         // The engine queues an AP's scan results before it shows the scan as
@@ -461,7 +479,9 @@ async fn run(s: AppState, bands: Vec<String>, trigger: &'static str, _running: R
         let (dfs, allowed, pinned, widths) = {
             let live = s.live.read().unwrap();
             let cfg = settings(live.state.as_deref());
-            (cfg.dfs, allowed(live.state.as_deref(), band, cfg.dfs), pinned(&live, band), (plan_widths(&cfg, band), plan_power(&cfg)))
+            let mut held = pinned_for_plan(&live, band);
+            held.extend(analysed);
+            (cfg.dfs, allowed(live.state.as_deref(), band, cfg.dfs), held, (plan_widths(&cfg, band), plan_power(&cfg)))
         };
         let (widths, power) = widths;
         let plan = match crate::channelplan::compute_plan(&s, band.clone(), dfs, allowed, pinned, widths, power).await {
@@ -1179,6 +1199,39 @@ mod tests {
     }
 
     #[test]
+    fn an_ap_the_spectrum_analyser_kept_from_a_runs_scan_is_pinned_for_its_plan() {
+        let (ap, other): (Mac, Mac) = ("02:00:00:00:00:01".parse().unwrap(), "02:00:00:00:00:02".parse().unwrap());
+        let mut live = Live::default();
+        for mac in [ap, other] {
+            crate::packetcap::tests::heard(&mut live, mac, json!({ "model": "U6M", "wifi_caps2": CAP_QUICK_SCAN, "radio_table": [{ "name": "wifi1", "radio": "na" }], "vap_table": [] }));
+        }
+        live.spectral.insert(ap, None);
+        assert!(pinned_for_plan(&live, "na").contains(&ap), "while it reads");
+        let (scanned, analysed) = run_scans(&mut live, Band::named("na").unwrap(), 1000);
+        assert_eq!((scanned, analysed), (vec![other], HashSet::from([ap])));
+        // Closed before the plan: no longer pinned as such, but this run's plan keeps it.
+        live.spectral.insert(ap, Some(std::time::Instant::now() - std::time::Duration::from_secs(60)));
+        assert!(!pinned_for_plan(&live, "na").contains(&ap));
+    }
+
+    #[test]
+    fn a_plan_made_before_the_spectrum_analyser_opened_is_applied() {
+        let ap: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let mut live = Live { state: Some(std::sync::Arc::new(state())), ..Default::default() };
+        crate::packetcap::tests::heard(&mut live, ap, json!({ "model": "U6M", "radio_table": [{ "name": "wifi1", "radio": "na" }], "vap_table": [] }));
+        live.spectral.insert(ap, None);
+        // A plan made now keeps it; one made before moves it, as applying checks.
+        assert!(pinned_for_plan(&live, "na").contains(&ap));
+        let held = pinned(&live, "na");
+        assert!(!held.contains(&ap));
+        let mut s = state();
+        assert_eq!(set_channels(&mut s, "na", &[Move::to(ap, 36)], &held).unwrap().len(), 1);
+        // A reason applying does check is named.
+        let refused = set_channels(&mut s, "na", &[Move::to(ap, 40)], &HashSet::from([ap])).unwrap_err();
+        assert!(refused.contains("scanning or capturing packets"), "{refused}");
+    }
+
+    #[test]
     fn an_excluded_ap_is_pinned_however_its_mac_is_written() {
         let mut s = state();
         s["setting"][2]["exclude_devices"] = json!(["020000000001", "not a mac"]);
@@ -1278,6 +1331,10 @@ mod tests {
         assert!(start_scans(&mut live, Band::named("na").unwrap(), 3001).is_empty());
         assert_eq!(live.scans[&ap].band, "ng");
         live.scans.clear();
+        // Nor one the spectrum analyser is open on.
+        live.spectral.insert(ap, Some(std::time::Instant::now()));
+        assert!(start_scans(&mut live, Band::named("na").unwrap(), 3002).is_empty());
+        live.spectral.insert(ap, Some(std::time::Instant::now() - std::time::Duration::from_secs(6)));
         assert_eq!(start_scans(&mut live, Band::named("na").unwrap(), 3002), [ap]);
         // A scan that has finished, though nothing polled the status since, holds the AP no longer.
         assert_eq!(start_scans(&mut live, Band::named("na").unwrap(), 3002 + SCAN_TIMEOUT), [ap]);

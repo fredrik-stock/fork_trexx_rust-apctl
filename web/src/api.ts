@@ -1549,6 +1549,60 @@ export const useLinkDetail = (mac: Mac, enabled: boolean) =>
     refetchIntervalInBackground: false,
   });
 
+/** One bin of a spectrum read: its centre, and the power in it (dBm) averaged over the read's FFTs and the strongest; null when it read nothing. */
+export interface SpectralBin {
+  mhz: number;
+  avg_dbm: number | null;
+  max_dbm: number | null;
+}
+
+/** One read of an AP radio's spectrum: the block measured (MHz) and its bins. */
+export interface Sweep {
+  primary_mhz: number;
+  centre_mhz: number;
+  start_mhz: number;
+  end_mhz: number;
+  samples: number;
+  noise_floor: number | null;
+  bins: SpectralBin[];
+}
+
+export interface SpectralRead {
+  ap_mac: Mac;
+  band: string;
+  at: number;
+  sweep: Sweep;
+}
+
+/** Another block a 5 GHz radio may read: its centre (MHz), first and last channels. */
+export interface SpectralBlock {
+  centre_mhz: number;
+  first: number;
+  last: number;
+}
+
+/** The radio's width and channel as reported, and the other blocks it may read (of its width, on channels allowed there, not its own). */
+export interface SpectralBlocks {
+  width: number | null;
+  channel: number | null;
+  blocks: SpectralBlock[];
+}
+
+/** The other blocks an AP's radio may read, while `enabled`; asked again when its width or channel (`at`) changes. */
+export const useSpectralBlocks = (mac: Mac, band: string, at: [number | null, number | null], enabled: boolean) =>
+  useQuery({ queryKey: ["spectral-blocks", mac, band, ...at], queryFn: getting<SpectralBlocks>(`/api/devices/${mac}/spectral/blocks?band=${band}`), enabled });
+
+/** An AP radio's spectrum, read over SSH every second while `enabled` (every 10 s while it can't be); on 5 GHz of another block when `centre` is given. */
+export const useSpectral = (mac: Mac, band: string, centre: number | null, enabled: boolean) =>
+  useQuery({
+    queryKey: ["spectral", mac, band, centre],
+    queryFn: getting<SpectralRead>(`/api/devices/${mac}/spectral?band=${band}${centre === null ? "" : `&centre=${centre}`}`),
+    enabled,
+    retry: false,
+    refetchInterval: (q) => (q.state.status === "error" ? 10_000 : 1_000),
+    refetchIntervalInBackground: false,
+  });
+
 /** A client's block, lock and own speed limit, from the settings. */
 export type ClientControls = Pick<ClientDetail, "blocked" | "locked_to" | "usergroup_id">;
 
