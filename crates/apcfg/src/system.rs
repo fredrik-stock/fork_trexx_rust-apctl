@@ -22,7 +22,17 @@ pub fn render(ctx: &Ctx) -> Result<(String, Value)> {
     let radios = wlan::radios(ctx);
     let wanted = wlan::deploy(ctx, &radios);
     let keys: Vec<(&str, &str)> = wanted.iter().map(|(id, _, r)| (*id, radios[*r].name)).collect();
-    let slots = meta.wireless(&keys, |radio, k| if qca_v2 { format!("{radio}ap{k}") } else { format!("ath{k}") });
+    // mcad builds its hostapd configs from these names, so an AP whose radios are not `ath`
+    // (MediaTek reports `ra0`/`rai0`) gets files for interfaces it does not have and its BSS
+    // never comes up. Those APs number VAPs per radio; `ath` numbers them across both, so the
+    // stored name's digits are the wrong number as well as the wrong prefix.
+    let mut slots = meta.wireless(&keys, |radio, k| if qca_v2 { format!("{radio}ap{k}") } else { format!("ath{k}") });
+    for (slot, (_, radio)) in slots.iter_mut().zip(&keys) {
+        if radio.starts_with("ra") {
+            let prefix = radio.trim_end_matches(|c: char| c.is_ascii_digit());
+            slot.device_name = format!("{prefix}{}", slot.on_radio);
+        }
+    }
     let vaps: Vec<Vap> = wanted
         .into_iter()
         .zip(slots)
