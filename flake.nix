@@ -7,14 +7,28 @@
 
   outputs =
     { nixpkgs, self }:
+    let
+      lib = nixpkgs.lib;
+      version = (builtins.fromTOML (builtins.readFile ./crates/controller/Cargo.toml)).package.version;
+      # Only what the build reads, so a change to flake.nix or nix/module.nix does not make a
+      # new store path (and a cache miss): the source is fixed as long as the code is.
+      src = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./Cargo.toml
+          ./Cargo.lock
+          ./crates
+          ./web
+        ];
+      };
+    in
     {
-      packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system: {
+      packages = lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system: {
         default = nixpkgs.legacyPackages.${system}.callPackage ./nix/apctl.nix {
-          src = self;
-          version = (builtins.fromTOML (builtins.readFile ./crates/controller/Cargo.toml)).package.version;
+          inherit src version;
         };
       });
 
-      nixosModules.default = import ./nix/module.nix;
+      nixosModules.default = import ./nix/module.nix { inherit self; };
     };
 }

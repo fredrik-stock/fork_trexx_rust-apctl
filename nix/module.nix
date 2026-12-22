@@ -1,3 +1,4 @@
+self:
 {
   config,
   lib,
@@ -8,14 +9,8 @@
 let
   cfg = config.services.apctl;
 
-  version = (builtins.fromTOML (builtins.readFile ../crates/controller/Cargo.toml)).package.version;
-
-  # ../. is this repository. It is passed as a path, not a derivation, so the package's store
-  # path is the one CI builds from the flake's `self` and pushes to the cache.
-  apctl = pkgs.callPackage ./apctl.nix {
-    src = ../.;
-    inherit version;
-  };
+  # The flake's package, so the derivation is the one CI builds and pushes to the cache.
+  apctl = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
 
   portOf = address: lib.toInt (lib.last (lib.splitString ":" address));
 
