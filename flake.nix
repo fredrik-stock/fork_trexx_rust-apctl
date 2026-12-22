@@ -14,5 +14,7 @@
           version = (builtins.fromTOML (builtins.readFile ./crates/controller/Cargo.toml)).package.version;
         };
       });
+
+      nixosModules.default = import ./nix/module.nix;
     };
 }
