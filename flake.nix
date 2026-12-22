@@ -1,9 +1,9 @@
 {
   description = "apctl, a controller for UniFi access points";
 
-  # Pinned to the nixpkgs NixOS 26.05 on boksen evaluates with: the same revision on both
+  # Pinned to the nixpkgs NixOS 26.11 on boksen evaluates with: the same revision on both
   # sides means the store paths built here are the ones that box substitutes from the cache.
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/1f607aa79b6356ed45d3cd3c8079c196e79efa2c";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/1fbe61b5b2777efca71359c92e61e1a638760997";
 
   outputs =
     { nixpkgs, self }:
